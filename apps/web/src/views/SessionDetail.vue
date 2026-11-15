@@ -1,16 +1,22 @@
 <script setup>
-import { ref, shallowRef, computed, watch, onMounted, onBeforeUnmount } from 'vue';
+import { ref, shallowRef, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue';
 import { useRouter, RouterLink } from 'vue-router';
 import { api } from '../api.js';
 import { useSessionsStore } from '../stores/sessions.js';
+import { useAccountsStore } from '../stores/accounts.js';
 import * as pool from '../composables/terminalPool.js';
 import TerminalPane from '../components/TerminalPane.vue';
 import KeyBar from '../components/KeyBar.vue';
 import Composer from '../components/Composer.vue';
+import ColorPicker from '../components/ColorPicker.vue';
+import TerminalLinkSheet from '../components/TerminalLinkSheet.vue';
+import { colorHex, colorMeta } from '../colors.js';
+import { sessionAccountInfo } from '../lib/session-account-pref.js';
 
 const props = defineProps({ id: { type: String, required: true } });
 const router = useRouter();
 const store = useSessionsStore();
+const accounts = useAccountsStore();
 
 const COMPOSER_KEY = 'codd.composer';
 // Claude Code 收到「文字 + \r」同一包時會把 \r 當成貼上內容；Enter 要隔一小段時間另外送
@@ -94,6 +100,9 @@ const uptime = computed(() => {
   return `${exited.value ? 'RAN' : 'UP'} ${fmtDur(end - start)}`;
 });
 
+// Claude 帳號：固定 #N alias / 預設；account 是 null（不是互動式 claude）就不顯示。alias 從帳號清單查，只顯示 alias 或遮罩過的 email
+const acct = computed(() => sessionAccountInfo(session.value?.account, accounts.claude.payload));
+
 const ctxPct = computed(() => {
   const v = session.value?.context_left_pct;
   return typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null;
@@ -143,16 +152,105 @@ function toggleComposer() {
 const showKeyBar = computed(() => !exited.value && (composerOn.value || coarse));
 const showComposer = computed(() => !exited.value && composerOn.value);
 
+// ───── 標記色（頁首色塊 → ColorPicker） ─────
+// 放在 .ident 外面：.ident 的 hover 會開「最近 prompt」popover，兩個浮層會疊在一起。
+// 手機版 .line1 整行隱藏（標題在 App 的 top bar），色塊不跟著藏，所以獨立成一個 flex item
+const tagHex = computed(() => colorHex(session.value?.color));
+const tagLabel = computed(() => {
+  const m = colorMeta(session.value?.color);
+  return m ? `${m.label}色` : '未標色';
+});
+const colorOpen = ref(false);
+const colorWrapRef = ref(null);
+const colorBtnRef = ref(null);
+
+async function toggleColor() {
+  if (colorOpen.value) {
+    closeColor(true);
+    return;
+  }
+  menuOpen.value = false;
+  colorOpen.value = true;
+  await nextTick();
+  colorWrapRef.value?.querySelector('[role="radio"][tabindex="0"]')?.focus({ preventScroll: true });
+}
+
+function closeColor(restoreFocus = false) {
+  if (!colorOpen.value) return;
+  colorOpen.value = false;
+  if (restoreFocus) colorBtnRef.value?.focus({ preventScroll: true });
+}
+
+async function pickColor(color) {
+  const id = props.id;
+  actionError.value = '';
+  try {
+    await store.setColor(id, color);
+  } catch (e) {
+    // store 已經還原顏色；只提示沒存到
+    if (props.id === id) actionError.value = `標記色沒存到：${e?.message || 'failed'}`;
+  }
+}
+
+// 點色塊（或在色塊上按 Enter / Space）= 選好了；←/→ 只換色不關
+function onColorPopClick(e) {
+  if (e.target.closest?.('[role="radio"]')) closeColor(true);
+}
+
+// Tab 離開才關；relatedTarget = null（Safari 點按鈕不給焦點）不算，交給 pointerdown 判斷
+function onColorFocusOut(e) {
+  if (e.relatedTarget && !colorWrapRef.value?.contains(e.relatedTarget)) closeColor(false);
+}
+
+// ───── 連結清單（終端機捲動紀錄 + 畫面裡的網址；點不到連結時的保底）─────
+const linksOpen = ref(false);
+const linkItems = shallowRef([]);
+const linksAnchor = ref(null);
+const linksBtnRef = ref(null);
+
+// 窄螢幕（< 900px）頁首放不下「連結」按鈕，改放在 ⋯ 選單裡：用畫面上看得到的那一個當錨點 / 還焦點
+function linksOpener() {
+  const btn = linksBtnRef.value;
+  if (btn && btn.offsetParent !== null) return btn;
+  return menuBtnRef.value || null;
+}
+
+function toggleLinks() {
+  if (linksOpen.value) {
+    closeLinks('toggle');
+    return;
+  }
+  menuOpen.value = false;
+  promptOpen.value = false;
+  closeColor(false);
+  // 開的當下掃一次（不是即時更新的清單）
+  linkItems.value = pool.listLinks(props.id);
+  const r = linksOpener()?.getBoundingClientRect();
+  linksAnchor.value = r ? { left: r.left, right: r.right, top: r.top, bottom: r.bottom } : null;
+  linksOpen.value = true;
+}
+
+function closeLinks(reason) {
+  if (!linksOpen.value) return;
+  linksOpen.value = false;
+  // 桌面：焦點回到「連結」按鈕（或 ⋯）；點了別的地方就不搶。觸控不動焦點（免得跳鍵盤）
+  if (!coarse && reason !== 'outside' && reason !== 'switch') linksOpener()?.focus({ preventScroll: true });
+}
+
 // ───── ⋯ menu ─────
 const menuOpen = ref(false);
 const menuRef = ref(null);
+const menuBtnRef = ref(null);
 function onDocPointerDown(e) {
   if (menuOpen.value && menuRef.value && !menuRef.value.contains(e.target)) menuOpen.value = false;
   if (promptOpen.value && coarse && !e.target.closest?.('.ident')) promptOpen.value = false;
+  if (colorOpen.value && colorWrapRef.value && !colorWrapRef.value.contains(e.target)) closeColor(false);
 }
 function onDocKeydown(e) {
   if (e.key === 'Escape' && menuOpen.value) menuOpen.value = false;
   if (e.key === 'Escape' && promptOpen.value) promptOpen.value = false;
+  // 焦點在色塊浮層裡才還給按鈕；在終端機裡按 Esc 不要把焦點搶走
+  if (e.key === 'Escape' && colorOpen.value) closeColor(!!colorWrapRef.value?.contains(document.activeElement));
 }
 
 // ───── 動作 ─────
@@ -270,10 +368,17 @@ watch(() => termState.value?.exited, (v) => { if (v) store.refresh({ force: true
 watch(() => props.id, () => {
   menuOpen.value = false;
   promptOpen.value = false;
+  colorOpen.value = false;
+  closeLinks('switch');
   actionError.value = '';
 });
 
+// 這頁整頁都是終端機：關掉根元素的 overscroll（下拉重新整理），
+// 在頁首、KeyBar 附近往下拖也不會重新整理；離開這頁就還原成瀏覽器預設
+const NO_PULL_CLASS = 'codd-no-pull';
+
 onMounted(() => {
+  document.documentElement.classList.add(NO_PULL_CLASS);
   if (!store.loaded) store.refresh();
   clock = setInterval(() => { now.value = Date.now(); }, 1000);
   document.addEventListener('pointerdown', onDocPointerDown, true);
@@ -281,6 +386,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  document.documentElement.classList.remove(NO_PULL_CLASS);
   clearInterval(clock);
   clock = null;
   document.removeEventListener('pointerdown', onDocPointerDown, true);
@@ -297,6 +403,35 @@ onBeforeUnmount(() => {
 
     <template v-else>
       <header class="head">
+        <div ref="colorWrapRef" class="tag-wrap">
+          <button
+            ref="colorBtnRef"
+            type="button"
+            class="tag-btn"
+            :style="tagHex ? { '--tag': tagHex } : null"
+            :title="`標記色：${tagLabel}`"
+            :aria-label="`標記色（${tagLabel}）`"
+            aria-haspopup="dialog"
+            :aria-expanded="colorOpen"
+            :disabled="!session"
+            @click="toggleColor"
+          ><span class="tag-dot" :class="{ none: !tagHex }" aria-hidden="true" /></button>
+          <div
+            v-if="colorOpen && session"
+            class="tag-pop"
+            role="dialog"
+            aria-label="這個 session 的標記色"
+            @click="onColorPopClick"
+            @focusout="onColorFocusOut"
+          >
+            <div class="tag-pop-label">標記色</div>
+            <ColorPicker
+              :model-value="session.color ?? null"
+              label="這個 session 的標記色"
+              @change="pickColor"
+            />
+          </div>
+        </div>
         <div
           class="ident"
           @mouseenter="identEnter"
@@ -324,12 +459,19 @@ onBeforeUnmount(() => {
             <span v-if="cwdTail" class="cwd cwd-tail"><span dir="ltr">{{ cwdTail }}</span></span>
             <span v-if="uptime" class="dot up">{{ uptime }}</span>
             <span v-if="ctxPct != null" class="dot" :class="{ low: ctxPct < 20 }">CTX {{ ctxPct }}%</span>
+            <span
+              v-if="acct"
+              class="dot acct"
+              :class="{ pinned: acct.pinned }"
+              :title="acct.title"
+            ><span class="acct-long">{{ acct.label }}</span><span v-if="acct.pinned" class="acct-short">{{ acct.tag || '固定' }}</span><span class="sr-only">（{{ acct.login }}）</span></span>
           </div>
           <div v-if="promptOpen && (lastPrompt || coarse)" class="popover" role="tooltip">
             <div class="pop-title">{{ title }}</div>
             <div class="pop-label">最近 PROMPT</div>
             <div class="pop-body">{{ lastPrompt || '（尚無紀錄）' }}</div>
             <div v-if="session?.cwd" class="pop-path">{{ session.cwd }}</div>
+            <div v-if="acct" class="pop-acct">CLAUDE 帳號：{{ acct.label }} · {{ acct.login }}</div>
           </div>
         </div>
 
@@ -346,6 +488,16 @@ onBeforeUnmount(() => {
             @click="store.toggleFocusMode()"
           >⤢</button>
           <button
+            ref="linksBtnRef"
+            type="button"
+            class="icon-btn links-btn"
+            :class="{ on: linksOpen }"
+            title="終端機裡的連結（開啟 / 複製）"
+            aria-haspopup="dialog"
+            :aria-expanded="linksOpen"
+            @click="toggleLinks"
+          >連結</button>
+          <button
             type="button"
             class="icon-btn glyph"
             :class="{ on: composerOn }"
@@ -355,6 +507,7 @@ onBeforeUnmount(() => {
           >⌨</button>
           <div ref="menuRef" class="menu-wrap">
             <button
+              ref="menuBtnRef"
               type="button"
               class="icon-btn"
               title="更多動作"
@@ -363,6 +516,8 @@ onBeforeUnmount(() => {
               @click="menuOpen = !menuOpen"
             >⋯</button>
             <div v-if="menuOpen" class="menu" role="menu">
+              <!-- 窄螢幕（< 900px）：頁首放不下「連結」按鈕，放這裡 -->
+              <button type="button" role="menuitem" class="links-item" aria-haspopup="dialog" @click="toggleLinks">⧉ 連結（開啟 / 複製）</button>
               <button type="button" role="menuitem" :disabled="!!busyAction" title="在 macOS 桌面另開一個 Terminal.app 跑同樣命令" @click="openDesktop">↗ OPEN IN TERMINAL.APP</button>
               <button type="button" role="menuitem" :disabled="!!busyAction" @click="restart">↻ RESTART</button>
               <button type="button" role="menuitem" class="m-danger" :disabled="!!busyAction || exited" @click="kill">■ KILL</button>
@@ -389,6 +544,17 @@ onBeforeUnmount(() => {
         <button type="button" class="primary" :disabled="!!busyAction" @click="restart">↻ RESTART</button>
         <button v-if="!session?.removed" type="button" class="danger" :disabled="!!busyAction" @click="remove">REMOVE</button>
       </div>
+
+      <TerminalLinkSheet
+        v-if="linksOpen"
+        mode="list"
+        :items="linkItems"
+        :variant="coarse ? 'sheet' : 'popover'"
+        :anchor="linksAnchor"
+        align="end"
+        :ignore="linksBtnRef"
+        @close="closeLinks"
+      />
 
       <div v-if="showKeyBar || showComposer" class="bottom">
         <KeyBar v-if="showKeyBar" @key="onKey" />
@@ -431,6 +597,11 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  /* 平板寬度時標題（至少 8ch）+ chip 可能比 .ident 還寬：裁在這裡，不要畫到右邊的按鈕上。
+     .ident 本身不能 overflow: hidden（最近 prompt 的 popover 掛在它下面）；padding / 負 margin 留空間給燈號的光暈 */
+  overflow: hidden;
+  padding: 4px;
+  margin: -4px;
 }
 .title {
   margin: 0;
@@ -523,6 +694,15 @@ onBeforeUnmount(() => {
 }
 .line2 > .dot:first-child::before { display: none; }
 .low { color: var(--danger); }
+/* Claude 帳號：固定的用 amber 系，預設的維持暗色；桌面寫完整（固定 #N alias），手機只留 #N */
+.acct {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+}
+.acct.pinned { color: var(--amber-dim); }
+.acct-short { display: none; }
 
 .popover {
   position: absolute;
@@ -564,10 +744,77 @@ onBeforeUnmount(() => {
   color: var(--dimmer);
   word-break: break-all;
 }
+.pop-acct {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
 /* 桌面是 hover 開的：滑鼠往下移到終端機時穿過 popover，點擊 / 選取要落在 xterm 上（同側欄的 popover） */
 @media (hover: hover) and (pointer: fine) {
   .popover { pointer-events: none; }
   .pop-body { max-height: 30vh; }
+}
+
+/* ───── 標記色 ───── */
+.tag-wrap {
+  position: relative;
+  flex: none;
+  /* 跟右邊的狀態燈靠近一點（.head 的 gap 是 12px） */
+  margin-right: -4px;
+}
+.tag-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 28px;
+  min-width: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  letter-spacing: 0;
+}
+.tag-btn::before,
+.tag-btn::after { content: none; }
+.tag-btn:hover {
+  border-color: var(--line-bright);
+  box-shadow: none;
+}
+.tag-btn:focus-visible { outline: 1px solid var(--amber); outline-offset: 1px; }
+.tag-btn[aria-expanded='true'] { border-color: var(--amber-dim); }
+/* 圓角方塊，不用圓點：跟狀態燈（● ◆ ○）的形狀分開 */
+.tag-dot {
+  display: block;
+  width: 12px;
+  height: 12px;
+  border-radius: 3px;
+  background: var(--tag);
+}
+.tag-dot.none {
+  background: transparent;
+  border: 1px dashed var(--dimmer);
+}
+.tag-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 30;
+  padding: 10px 12px;
+  background: var(--bg-lift);
+  border: 1px solid var(--line-bright);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.6);
+  width: max-content;
+  max-width: calc(100vw - 24px);
+}
+.tag-pop-label {
+  margin-bottom: 8px;
+  font-size: 11px;
+  letter-spacing: 0.16em;
+  color: var(--dim);
+}
+@media (pointer: coarse) {
+  .tag-btn { width: 36px; height: 40px; }
+  .tag-dot { width: 14px; height: 14px; }
 }
 
 /* ───── actions ───── */
@@ -596,6 +843,18 @@ onBeforeUnmount(() => {
 }
 @media (pointer: coarse) {
   .icon-btn { min-width: 40px; min-height: 40px; }
+}
+.links-item { display: none; }
+/* 頁首放不下：手機會擠掉路徑、平板寬度（側欄開著）會擠掉狀態 chip。改放進 ⋯ 選單 */
+@media (max-width: 899px) {
+  .links-btn { display: none; }
+  .menu .links-item { display: block; }
+}
+.links-btn {
+  font-family: var(--cjk);
+  font-size: 13.5px;
+  letter-spacing: 0.04em;
+  padding: 0 8px;
 }
 .fs {
   min-width: 22px;
@@ -670,6 +929,7 @@ onBeforeUnmount(() => {
   /* 手機版的標題與狀態已經在 App 的 top bar：這裡只留路徑 / 時間 + 動作 */
   .line1 { display: none; }
   .head { padding: 4px 6px 4px 10px; gap: 6px; }
+  .tag-wrap { margin: 0 0 0 -6px; }
   .line2 { margin-top: 0; font-size: 12.5px; }
   .ident { cursor: pointer; }
   .only-desktop { display: none; }
@@ -680,6 +940,11 @@ onBeforeUnmount(() => {
   .cwd-long { display: none; }
   /* 空間不夠時從左邊截掉，保留最後一層資料夾（同側欄的 RTL 作法；內層 dir=ltr 保持字元順序） */
   .cwd-tail { display: inline; direction: rtl; text-align: left; }
+  /* 帳號：固定的只留 #N（完整的在點標頭開的浮層裡），預設的不佔位置 */
+  .acct { flex: none; }
+  .acct:not(.pinned) { display: none; }
+  .acct-long { display: none; }
+  .acct-short { display: inline; }
   .missing { padding: 20px 16px; }
 }
 </style>

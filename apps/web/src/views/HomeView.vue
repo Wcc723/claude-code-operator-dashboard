@@ -1,12 +1,26 @@
 <script setup>
+// 首頁：有 session 在跑就直接進最近開的那個；沒有才顯示 LAUNCH 面板。
+// LAUNCH 用哪個 Claude 帳號開（預設 / 固定 #N）跟 + NEW 選單、PROJECTS 頁共用同一份選擇（AccountPicker，記在這台裝置）。
 import { computed, onMounted, ref, watch } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api } from '../api.js';
 import { useSessionsStore } from '../stores/sessions.js';
+import { useAccountsStore } from '../stores/accounts.js';
 import SetupGuide from '../components/SetupGuide.vue';
+import AccountPicker from '../components/AccountPicker.vue';
+import {
+  accountForProfile, effectiveAccount, newSessionAccountPref, profileCanPin,
+} from '../lib/session-account-pref.js';
 
 const store = useSessionsStore();
+const accounts = useAccountsStore();
 const router = useRouter();
+
+// 目前選的帳號（記住的帳號已經不在清單裡 = 預設）；選了固定帳號但這個 project 不能固定：會用預設開
+const chosenAccount = computed(() => effectiveAccount(newSessionAccountPref(), accounts.claude.payload));
+function fallsBackToDefault(p) {
+  return chosenAccount.value !== 'default' && !profileCanPin(p);
+}
 
 const decided = ref(false);
 const redirecting = ref(false);
@@ -52,7 +66,7 @@ async function launch(p) {
   spawningId.value = p.id;
   error.value = null;
   try {
-    const s = await store.spawn(p.id);
+    const s = await store.spawn(p.id, undefined, accountForProfile(p, newSessionAccountPref(), accounts.claude.payload));
     router.push(`/sessions/${s.id}`);
   } catch (e) {
     error.value = e.message;
@@ -91,13 +105,15 @@ function fmtWhen(iso) {
 
     <template v-else>
       <h2>FANCY/CODD</h2>
-      <p class="section-meta">NO ACTIVE SESSION · 選一個 profile 開始</p>
+      <p class="section-meta">NO ACTIVE SESSION · 選一個 project 開始</p>
       <p v-if="error" class="error">{{ error }}</p>
 
       <section class="card launch">
         <h3>LAUNCH</h3>
+        <!-- 可以固定的 Claude 帳號少於 2 個時不顯示（一律用預設開） -->
+        <AccountPicker v-if="store.profiles.length" class="acct-row" />
         <p v-if="!store.profiles.length" class="notice">
-          // 還沒有 launch profile — <RouterLink to="/profiles">到 PROFILES 建立一個 →</RouterLink>
+          // 還沒有 project — <RouterLink to="/projects">到 PROJECTS 建立一個 →</RouterLink>
         </p>
         <div v-else class="profiles">
           <button
@@ -113,6 +129,7 @@ function fmtWhen(iso) {
             </span>
             <span class="p-cwd">{{ p.cwd }}</span>
             <span class="p-cmd">$ {{ p.command }}</span>
+            <span v-if="fallsBackToDefault(p)" class="p-acct">這個 project 不能固定帳號，會用預設開</span>
           </button>
         </div>
       </section>
@@ -186,6 +203,14 @@ function fmtWhen(iso) {
 }
 .p-cwd { color: var(--dim); }
 .p-cmd { color: var(--dimmer); }
+.p-acct {
+  padding-left: 18px;
+  font-family: var(--cjk);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--amber-dim);
+}
+.acct-row { margin: 0 0 12px; }
 
 .recent { margin-top: 22px; }
 .setup-wrap { margin-top: 30px; }

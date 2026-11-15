@@ -1,4 +1,4 @@
-import { readFile, readdir, stat, open } from 'node:fs/promises';
+import { readFile, readdir, stat, open, realpath } from 'node:fs/promises';
 import { join, resolve, basename, sep, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
 import { resolveStatusDir, termDir, usageDir } from './status-paths.js';
@@ -13,6 +13,8 @@ import { resolveStatusDir, termDir, usageDir } from './status-paths.js';
 
 const TERMINAL_ID_RE = /^[0-9a-f-]{36}$/i;
 const CLAUDE_SESSION_ID_RE = /^[A-Za-z0-9-]{1,128}$/;
+// 要拿去 --resume 的 id：只認 UUID
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TAIL_BYTES = 256 * 1024;
 const HEAD_BYTES = 64 * 1024;
 const TRANSCRIPT_CACHE_MAX = 200;
@@ -25,6 +27,8 @@ const FIRST_PROMPT_MAX = 60;
 const STATES = new Set(['busy', 'waiting', 'idle', 'ended']);
 const REASONS = new Set(['permission', 'question', 'plan']);
 const REGISTRY_STATES = new Set(['busy', 'idle', 'waiting']);
+// registry 的 'shell' = 閒置但有背景工作（Claude 在輸入提示等使用者）→ 當 idle
+const REGISTRY_ALIASES = new Map([['shell', 'idle']]);
 // hook 漏掉的轉換（核准權限、Esc 中斷、turn 中 compact）只靠 registry 修正，而且只往 busy / idle 修：
 // waiting 是最吵的狀態，只信 hook。差距要超過這個值才算「registry 比較新」，避開兩邊同時寫的競態
 const REGISTRY_RECONCILE_TO = new Set(['busy', 'idle']);
@@ -267,19 +271,57 @@ export class SessionInsights {
     return { hook_last_at: hook, statusline_last_at: statusline, usage_last_at: usage };
   }
 
-  async _enrichRecord(rec) {
-    const id = typeof rec.id === 'string' && TERMINAL_ID_RE.test(rec.id) ? rec.id : null;
-    const tdir = termDir(this.statusDir);
-    const [hookRaw, slRaw] = id
-      ? await Promise.all([
-          readJson(join(tdir, `${id}.hook.json`)),
-          readJson(join(tdir, `${id}.statusline.json`)),
-        ])
-      : [null, null];
-    const belongs = (o) => o && (o.codd_terminal_id == null || o.codd_terminal_id === id);
-    const hook = belongs(hookRaw) ? hookRaw : null;
-    const sl = belongs(slRaw) ? slRaw : null;
+  // 重開時能不能接續對話（TerminalManager.respawn 用）：projectRoots 底下有沒有 <encodeProjectDir(cwd)>/<id>.jsonl。
+  // 固定帳號的 session 用 cswap --share-history，projects/ 連到 ~/.claude/projects，所以也在這裡找得到。
+  // id 不是 UUID 一律 false；空檔（還沒講過話）也當成沒有。
+  // cwd 經過 symlink（例如 /tmp → /private/tmp）時，claude 用的是實際路徑（getcwd）：兩種寫法都找
+  async hasTranscript(cwd, claudeSessionId) {
+    if (typeof cwd !== 'string' || !isAbsolute(cwd)) return false;
+    if (typeof claudeSessionId !== 'string' || !UUID_RE.test(claudeSessionId)) return false;
+    const dirs = [resolve(cwd)];
+    try {
+      const real = await realpath(cwd);
+      if (!dirs.includes(real)) dirs.push(real);
+    } catch { /* cwd 不存在就只用字面路徑 */ }
+    for (const dir of dirs) {
+      const rel = join(encodeProjectDir(dir), `${claudeSessionId}.jsonl`);
+      for (const root of this.projectRoots) {
+        try {
+          const st = await stat(join(root, rel));
+          if (st.isFile() && st.size > 0) return true;
+        } catch { /* 這個 root 沒有 */ }
+      }
+    }
+    return false;
+  }
 
+  // hook / statusline 回報的目前 Claude session id（session 裡 /clear、/resume 之後會跟開的時候不同）。
+  // 只給 server 內部用（重開時決定接哪個對話）；不是 UUID 回 null
+  async reportedSessionId(terminalId) {
+    const { hook, sl } = await this._termReports(terminalId);
+    const sid = str(hook?.session_id) ?? str(sl?.session_id);
+    return sid && UUID_RE.test(sid) ? sid : null;
+  }
+
+  // STATUS_DIR/term/<PTY id>.{hook,statusline}.json：檔名用 CODD 的 PTY id，不是 Claude session id，
+  // 所以重開接續的 session（claude_session_id 是舊對話的 id、跟 PTY id 不同）一樣讀得到自己的回報
+  async _termReports(terminalId) {
+    const id = typeof terminalId === 'string' && TERMINAL_ID_RE.test(terminalId) ? terminalId : null;
+    if (!id) return { id: null, hook: null, sl: null };
+    const tdir = termDir(this.statusDir);
+    const [hookRaw, slRaw] = await Promise.all([
+      readJson(join(tdir, `${id}.hook.json`)),
+      readJson(join(tdir, `${id}.statusline.json`)),
+    ]);
+    const belongs = (o) => o && (o.codd_terminal_id == null || o.codd_terminal_id === id);
+    return { id, hook: belongs(hookRaw) ? hookRaw : null, sl: belongs(slRaw) ? slRaw : null };
+  }
+
+  async _enrichRecord(rec) {
+    const { hook, sl } = await this._termReports(rec.id);
+
+    // 重開接續的 session：claude_session_id 是 --resume 的舊對話 id（跟 PTY id 不同），
+    // transcript（projects/<cwd>/<id>.jsonl）與 registry（sessionId）都用它找，標題、狀態照常
     const claudeSessionId = str(hook?.session_id) ?? str(sl?.session_id) ?? str(rec.claude_session_id);
     const configDir = this._configDir(hook, sl);
     let tr = null;
@@ -425,6 +467,11 @@ export class SessionInsights {
   async _registryMatch(rec, claudeSessionId, configDir = null) {
     const homes = [this.claudeHome];
     if (configDir && configDir !== this.claudeHome) homes.push(configDir);
+    // TerminalManager.resolveLive(…, { requireMcp }) 帶的內部欄位：profile env 換了 CLAUDE_CONFIG_DIR、又沒裝 hook 時，
+    // 只有從這裡才找得到該 session 的 registry
+    const ptyDir = typeof rec._claude_config_dir === 'string' && isAbsolute(rec._claude_config_dir)
+      ? resolve(rec._claude_config_dir) : null;
+    if (ptyDir && !homes.includes(ptyDir)) homes.push(ptyDir);
     for (const home of homes) {
       const items = await this._loadRegistry(join(home, 'sessions'));
       const hit = items.find(e => (Number.isInteger(rec.pid) && e.pid === rec.pid)
@@ -452,7 +499,7 @@ export class SessionInsights {
         items = all.filter(Boolean).map(o => ({
           pid: Number.isInteger(o.pid) ? o.pid : null,
           sessionId: str(o.sessionId),
-          status: str(o.status),
+          status: REGISTRY_ALIASES.get(str(o.status)) ?? str(o.status),
           statusUpdatedAt: o.statusUpdatedAt ?? o.updatedAt ?? null,
         }));
       } catch {}
