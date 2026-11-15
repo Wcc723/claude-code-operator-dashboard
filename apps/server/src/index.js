@@ -18,6 +18,7 @@ import { SessionInsights } from './services/session-insights.js';
 import { resolveStatusDir } from './services/status-paths.js';
 import { SystemSampler } from './services/system-stats.js';
 import { ClaudeAccounts } from './services/claude-accounts.js';
+import { ClaudeSwitchCoordinator } from './services/claude-switch.js';
 import { CodexAccounts } from './services/codex-accounts.js';
 import { McpTokens } from './services/mcp-tokens.js';
 import { ArtifactRepo } from './services/artifact-repo.js';
@@ -78,13 +79,22 @@ if (process.env.CODD_ARTIFACTS_MCP !== '0') {
 const reader = new ChannelReader(process.env.CHANNEL_PATH);
 const repo = new KanbanRepo(db);
 const profileRepo = new LaunchProfileRepo(db);
+const statusDir = resolveStatusDir();
+const insights = new SessionInsights({ statusDir });
+// 帳號切換：Claude 走 cswap、Codex 走 codex app-server + 本機帳號庫（CSWAP_BIN / CODEX_BIN / CODEX_HOME / CODD_CODEX_VAULT）
+const claudeAccounts = new ClaudeAccounts();
+const codexAccounts = new CodexAccounts();
 const terminal = new TerminalManager({
   profiles: profileRepo,
   logDir: join(dataDir, 'sessions'),
   mcp: mcpTokens,
+  // 固定帳號的 session（cswap run）要查帳號清單；重開接續對話前確認 transcript 在不在
+  claudeAccounts,
+  hasTranscript: (cwd, claudeSessionId) => insights.hasTranscript(cwd, claudeSessionId),
+  reportedSessionId: (terminalId) => insights.reportedSessionId(terminalId),
 });
-const statusDir = resolveStatusDir();
-const insights = new SessionInsights({ statusDir });
+// 切換預設帳號時顧到固定帳號的 session（受影響時先問、再重開或只切換）
+const claudeSwitch = new ClaudeSwitchCoordinator({ claude: claudeAccounts, terminal });
 const artifactMaxBytes = Number(process.env.CODD_ARTIFACT_MAX_BYTES);
 const artifactRepo = new ArtifactRepo(db, {
   maxContentBytes: Number.isFinite(artifactMaxBytes) && artifactMaxBytes > 0 ? artifactMaxBytes : undefined,
@@ -95,9 +105,6 @@ const notifier = new ArtifactNotifier({
   notifyOnUnknown: process.env.CODD_ARTIFACT_NOTIFY_UNKNOWN === '1',
 });
 const sampler = new SystemSampler({ terminal });
-// 帳號切換：Claude 走 cswap、Codex 走 codex app-server + 本機帳號庫（CSWAP_BIN / CODEX_BIN / CODEX_HOME / CODD_CODEX_VAULT）
-const claudeAccounts = new ClaudeAccounts();
-const codexAccounts = new CodexAccounts();
 const authGate = new AuthGate({
   clientId: process.env.GOOGLE_CLIENT_ID,
   allowedEmail: process.env.ALLOWED_EMAIL,
@@ -157,7 +164,7 @@ app.use('/api/launch-profiles', protect, launchProfilesRouter(profileRepo));
 app.use('/api/terminal/sessions', protect, sessionsRouter(terminal, insights));
 app.use('/api/system', protect, systemRouter(sampler, insights));
 app.use('/api/setup', protect, setupRouter({ statusDir, repoRoot: resolve(__dirname, '../../..') }));
-app.use('/api/accounts', protect, accountsRouter({ claude: claudeAccounts, codex: codexAccounts }));
+app.use('/api/accounts', protect, accountsRouter({ claude: claudeAccounts, codex: codexAccounts, claudeSwitch }));
 app.use('/api/artifacts', protect, artifactsRouter({ repo: artifactRepo, notifier, terminal, insights }));
 // MCP 不經過 protect（Claude Code 沒有登入 cookie）：用 per-session bearer token，且只接受本機直連
 if (mcpTokens) app.use('/api/mcp', mcpRouter({ tokens: mcpTokens, repo: artifactRepo, terminal, insights, publicUrl }));

@@ -66,9 +66,14 @@ export const api = {
   listSessions: () => request('/terminal/sessions'),
   getSession: (id) => request(`/terminal/sessions/${id}`),
   getSessionLog: (id, tail = 200) => request(`/terminal/sessions/${id}/log?tail=${tail}`),
-  spawnSession: (profile_id, size) => request('/terminal/sessions', {
+  // account：'default'（預設登入，跟著側欄切換的帳號）或帳號編號（固定 #N）；不帶 = 預設
+  spawnSession: (profile_id, size, account) => request('/terminal/sessions', {
     method: 'POST',
-    body: JSON.stringify({ profile_id, ...(size ? { cols: size.cols, rows: size.rows } : {}) }),
+    body: JSON.stringify({
+      profile_id,
+      ...(size ? { cols: size.cols, rows: size.rows } : {}),
+      ...(account != null ? { account } : {}),
+    }),
   }),
   resizeSession: (id, { cols, rows, client_id }) => request(`/terminal/sessions/${id}/resize`, {
     method: 'POST',
@@ -94,9 +99,12 @@ export const api = {
 
   // 帳號與用量：Claude（cswap）與 Codex（codex app-server + 本機帳號庫）
   getClaudeAccounts: ({ refresh = false } = {}) => request(`/accounts/claude${refresh ? '?refresh=1' : ''}`),
-  switchClaudeAccount: (number) => request('/accounts/claude/switch', {
+  // sessions：有固定帳號的 session 會受影響時怎麼處理（'restart' 重開並接續對話 | 'keep' 只切換）。
+  // 不帶時 server 遇到受影響的 session 回 409 { code: 'pinned_sessions', from, to, affected }，什麼都不做。
+  // confirm：使用者看過的 409 內容 { from, affected: [{ id, effect }] }；server 重算的不一樣就再回 409（changed: true）
+  switchClaudeAccount: (number, sessions, confirm) => request('/accounts/claude/switch', {
     method: 'POST',
-    body: JSON.stringify({ number }),
+    body: JSON.stringify(sessions ? { number, sessions, ...(confirm ? { confirm } : {}) } : { number }),
   }),
   getCodexAccounts: ({ refresh = false } = {}) => request(`/accounts/codex${refresh ? '?refresh=1' : ''}`),
   saveCodexAccount: (label) => request('/accounts/codex/save-current', {

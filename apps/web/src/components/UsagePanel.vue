@@ -153,6 +153,11 @@ function mutationError(kind) {
   if (open.value === kind) return '';
   return accounts[kind].mutationError?.message || '';
 }
+// 浮層關掉之後才拿到的操作結果（例如重開並接續對話後換到新的 session，換頁把浮層關了）：一則，可以按掉
+function noticeOf(kind) {
+  if (open.value === kind) return null;
+  return accounts[kind].notice || null;
+}
 
 const refreshing = ref(false);
 async function refreshAll() {
@@ -314,6 +319,15 @@ watch([claudeMode, codexMode], ([c, x]) => {
           <span class="p-err-text">{{ mutationError('claude') }}</span>
           <button type="button" class="p-x" aria-label="關閉這則錯誤" @click="accounts.clearMutationError('claude')">✕</button>
         </p>
+        <p
+          v-if="noticeOf('claude')"
+          class="p-notice"
+          :class="noticeOf('claude').tone"
+          :role="noticeOf('claude').tone === 'error' ? 'alert' : 'status'"
+        >
+          <span class="p-notice-text">{{ noticeOf('claude').message }}</span>
+          <button type="button" class="p-x" aria-label="關閉這則訊息" @click="accounts.clearNotice('claude')">✕</button>
+        </p>
       </div>
 
       <div v-else-if="claudeMode === 'fallback'" class="prov" :class="{ stale: fallbackStale }">
@@ -362,6 +376,15 @@ watch([claudeMode, codexMode], ([c, x]) => {
         <p v-if="mutationError('codex')" class="p-err" role="alert" :title="mutationError('codex')">
           <span class="p-err-text">{{ mutationError('codex') }}</span>
           <button type="button" class="p-x" aria-label="關閉這則錯誤" @click="accounts.clearMutationError('codex')">✕</button>
+        </p>
+        <p
+          v-if="noticeOf('codex')"
+          class="p-notice"
+          :class="noticeOf('codex').tone"
+          :role="noticeOf('codex').tone === 'error' ? 'alert' : 'status'"
+        >
+          <span class="p-notice-text">{{ noticeOf('codex').message }}</span>
+          <button type="button" class="p-x" aria-label="關閉這則訊息" @click="accounts.clearNotice('codex')">✕</button>
         </p>
       </div>
     </div>
@@ -557,6 +580,25 @@ button.p-head.on .caret { color: var(--amber); }
   font-size: 11px;
   letter-spacing: 0.04em;
   color: var(--amber);
+}
+
+/* 浮層關掉之後才拿到的操作結果：可以換行（重開的結果會比較長），可以按掉 */
+.p-notice {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--success);
+}
+.p-notice.error { color: var(--danger); }
+.p-notice-text {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 /* 浮層關著時的帳號操作失敗：一行紅字，可以按掉 */

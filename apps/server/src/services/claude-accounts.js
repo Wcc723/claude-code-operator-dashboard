@@ -6,6 +6,9 @@
 // 快取 20 s；同一時間只跑一個 list（single-flight），?refresh=1 在 5 s 內重複按也只回快取。
 // 「已過重置時間」與 usage_age_seconds 依回應當下的時間換算，所以快取存的是 cswap 原始 JSON。
 
+import { realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { resolveBin, childEnv } from './bin-resolve.js';
 import {
   runCommand, binVersion, maskEmail, sanitizeMessage, lastLine,
@@ -139,6 +142,38 @@ function parseNumber(v) {
   return null;
 }
 
+/** 帳號編號：整數或純數字字串，1..9999；不合法回 null（切換與 session 固定帳號用同一套規則） */
+export function parseAccountNumber(v) {
+  const n = parseNumber(v);
+  return n !== null && n >= 1 && n <= MAX_ACCOUNT_NUMBER ? n : null;
+}
+
+function realOrResolved(p) {
+  try { return realpathSync(p); } catch { return resolve(p); }
+}
+
+/**
+ * CODD 的 server 自己用 CLAUDE_CONFIG_DIR 指到 ~/.claude 以外的地方時不能固定帳號（回給使用者看的原因；可以固定回 null）：
+ * cswap list / switch 跟著這個環境變數看那個資料夾的登入，固定 session 的 PTY 卻會拿掉它，cswap run 改用 ~/.claude
+ * 判斷「是不是預設帳號」，兩邊對不上，獨立登入與否會判斷錯（同一帳號兩份登入卻沒有提醒）。指到 ~/.claude 本身（含 symlink）沒關係
+ */
+export function serverConfigDirPinError(env = process.env) {
+  const raw = typeof env?.CLAUDE_CONFIG_DIR === 'string' ? env.CLAUDE_CONFIG_DIR.trim() : '';
+  if (!raw) return null;
+  const home = typeof env?.HOME === 'string' && env.HOME ? env.HOME : homedir();
+  const dir = raw.startsWith('~') ? resolve(home, raw.slice(1).replace(/^\//, '')) : raw;
+  if (!dir.startsWith('/')) return null;
+  if (realOrResolved(dir) === realOrResolved(join(home, '.claude'))) return null;
+  return 'CODD 的 server 用 CLAUDE_CONFIG_DIR 指定了 ~/.claude 以外的 Claude 設定資料夾，cswap 判斷預設帳號的依據會不一致，不能固定帳號';
+}
+
+// 找不到 cswap 時給使用者看的訊息（list 與 session 固定帳號共用）
+function missingBinError(bin) {
+  return bin.source === 'env'
+    ? `${bin.envVar} 指到的 cswap 不存在或不能執行`
+    : '找不到 cswap，安裝後即可切換帳號';
+}
+
 export class ClaudeAccounts {
   constructor({ env = process.env, now = () => Date.now(), listTimeoutMs = LIST_TIMEOUT_MS, switchTimeoutMs = SWITCH_TIMEOUT_MS } = {}) {
     this.env = env;
@@ -155,6 +190,12 @@ export class ClaudeAccounts {
     return resolveBin('cswap', this.env);
   }
 
+  /** session 固定帳號用：跟 list / switch 同一支 cswap。找不到時 path 為 null，error 是給使用者看的訊息 */
+  cswapBin() {
+    const bin = this._bin();
+    return { path: bin.path, error: bin.path ? null : missingBinError(bin) };
+  }
+
   async _fetch() {
     const startedAt = this.now();
     const bin = this._bin();
@@ -162,9 +203,7 @@ export class ClaudeAccounts {
       return {
         at: startedAt,
         available: false,
-        error: bin.source === 'env'
-          ? `${bin.envVar} 指到的 cswap 不存在或不能執行`
-          : '找不到 cswap，安裝後即可切換帳號',
+        error: missingBinError(bin),
         version: null,
         raw: null,
       };
@@ -217,6 +256,8 @@ export class ClaudeAccounts {
       active_number: norm.active_number,
       fetched_at: new Date(c.at).toISOString(),
       accounts: norm.accounts,
+      // session 固定帳號不能用的原因（server 的 CLAUDE_CONFIG_DIR 設定）；可以用是 null。前端據此不顯示帳號選擇
+      pin_error: serverConfigDirPinError(this.env),
     };
   }
 

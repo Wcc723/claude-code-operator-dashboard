@@ -3,8 +3,12 @@
 // Teleport 到 body、position: fixed：.sidebar 是 overflow:hidden、手機 drawer 還有 transform，
 // 放在側欄裡面會被裁掉或座標跑掉。位置跟著觸發按鈕算：左緣 / 寬度對齊側欄，底邊貼在按鈕上方，往上長。
 // 所有危險操作（切換 / 移除）都是行內二次確認，不用 window.confirm（手機 PWA 上會被擋或很突兀）。
+// Claude 切換時有固定帳號的 session 會受影響（server 回 409 pinned_sessions）：在同一列展開說明，
+// 讓使用者選「重開並接續對話」/「只切換」/「取消」（見 SPEC 的 session 帳號 預設 / 固定）。
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
-import { useAccountsStore } from '../stores/accounts.js';
+import { useRoute, useRouter } from 'vue-router';
+import { isPinnedSessionsError, useAccountsStore } from '../stores/accounts.js';
+import { useSessionsStore } from '../stores/sessions.js';
 import UsageRows from './UsageRows.vue';
 import {
   accountName, accountTitle, ageSeconds, dedupeResets, relTime, splitClaudeWindows, usageWindow,
@@ -18,6 +22,9 @@ const props = defineProps({
 const emit = defineEmits(['close']); // payload：true = 焦點還給觸發按鈕
 
 const store = useAccountsStore();
+const sessions = useSessionsStore();
+const route = useRoute();
+const router = useRouter();
 const el = ref(null);
 const headId = `acct-pop-${props.provider}`;
 
@@ -65,7 +72,9 @@ function statusNote(a) {
 }
 
 // ───── 行內操作 ─────
-const pending = ref(null); // { type: 'switch' | 'remove' | 'rename' | 'save', key, value? }
+// { type: 'switch' | 'pinned' | 'remove' | 'rename' | 'save', key, value? }
+// 'pinned'：切換被 server 擋下來問固定帳號的 session 怎麼辦；多帶 from / to / affected / running（'restart' | 'keep' | null）
+const pending = ref(null);
 const errorAt = ref(null); // { key, message }；key 'top' = 放在最上面
 const done = ref('');
 
@@ -114,21 +123,44 @@ function cancel() {
   pending.value = null;
   if (!p) return;
   if (p.type === 'save') focusSel('[data-act="save"]');
-  else focusSel(`[data-act="${p.type}-${p.key}"]`);
+  // 固定帳號的說明是從「切換」展開的：焦點回到那一列的切換按鈕
+  else focusSel(`[data-act="${p.type === 'pinned' ? 'switch' : p.type}-${p.key}"]`);
 }
 
-async function run(key, fn, okText) {
+// 浮層還在不在：操作進行中浮層可能被關掉（換頁、點外面、Esc、手機 drawer 收起來），
+// 「重開並接續對話」把正在看的 session 換成新 id 時也會換頁關掉。之後才拿到的結果改放 store（側欄顯示）
+let alive = true;
+
+// fn 回傳字串（成功訊息），或 { text, problem }：成功但有一部分沒做成（例如有 session 沒重開），problem 用錯誤色標在那一列。
+// onError(e) 回 true = 呼叫端自己處理了（例如改成展開固定帳號的說明），不當成錯誤顯示
+async function run(key, fn, okText, onError = null) {
   errorAt.value = null;
   done.value = '';
   // 進行中「確定 / 儲存」會 disabled（瀏覽器把焦點丟回 body），結束後確認區整塊拆掉：
   // 先把焦點停在浮層本身，Tab 循環（掛在浮層的 keydown）才接得住
   el.value?.focus({ preventScroll: true });
   try {
-    const text = await fn();
+    const out = await fn();
+    const text = (out && typeof out === 'object' ? out.text : out) ?? okText;
+    const problem = out && typeof out === 'object' ? out.problem : '';
+    if (!alive) {
+      store.setNotice(props.provider, problem ? `${text}；${problem}` : text, problem ? 'error' : 'ok');
+      return;
+    }
     pending.value = null;
-    done.value = text ?? okText;
+    done.value = text;
+    if (problem) errorAt.value = { key, message: problem };
     focusSel('.ap-done');
   } catch (e) {
+    if (!alive) {
+      // store 的 mutationError 只有原本的訊息（重開結果是後來補進 e.message 的）：換成這一則，側欄不要出現兩行
+      store.clearMutationError(props.provider);
+      store.setNotice(props.provider, isPinnedSessionsError(e)
+        ? '沒有切換：有固定帳號的 session 會受影響，打開帳號清單再按一次切換，會先問你要怎麼處理'
+        : (e.message || '操作失敗'), 'error');
+      return;
+    }
+    if (onError?.(e)) return;
     pending.value = null;
     errorAt.value = { key, message: e.message || '操作失敗' };
     // 錯誤訊息可以 focus（tabindex=-1），找不到就退回浮層本身（focusSel 的 fallback）
@@ -138,10 +170,138 @@ async function run(key, fn, okText) {
 
 function confirmSwitch(a) {
   const name = accountName(a);
+  if (!isClaude.value) {
+    return run(keyOf(a), async () => {
+      const sw = await store.switchCodex(a.id);
+      return sw ? `已切換到 ${name}` : `${name} 已經是目前帳號`;
+    });
+  }
   return run(keyOf(a), async () => {
-    const sw = isClaude.value ? await store.switchClaude(a.number) : await store.switchCodex(a.id);
-    return sw ? `已切換到 ${name}` : `${name} 已經是目前帳號`;
-  });
+    const r = await store.switchClaude(a.number);
+    // 沒有受影響的 session 時 server 照舊直接切換；固定帳號的 session 只是記錄可能變了，順便更新列表
+    sessions.refresh({ force: true });
+    return r.switched ? `已切換到 ${name}` : `${name} 已經是目前帳號`;
+  }, null, (e) => askPinned(a, e));
+}
+
+// ───── 切換會影響固定帳號的 session ─────
+// server 回 409 pinned_sessions（什麼都還沒做）：在同一列展開說明與三個按鈕
+function askPinned(a, e) {
+  if (!isPinnedSessionsError(e)) return false;
+  const b = e.body ?? {};
+  const affected = (Array.isArray(b.affected) ? b.affected : [])
+    .filter((x) => x && typeof x.id === 'string')
+    .map((x) => ({ id: x.id, effect: x.effect === 'join' ? 'join' : 'leave', number: Number.isInteger(x.number) ? x.number : null }));
+  pending.value = {
+    type: 'pinned',
+    key: keyOf(a),
+    from: Number.isInteger(b.from) ? b.from : null,
+    to: Number.isInteger(b.to) ? b.to : a.number,
+    affected,
+    running: null,
+    // 按了重開 / 只切換之後 server 重算，受影響的 session 跟剛剛看到的不一樣：server 什麼都沒做，再問一次
+    changed: b.changed === true,
+  };
+  // 預設焦點放在「取消」（同其他確認）：連按 Enter 不會誤觸重開
+  focusSel(`[data-cancel="pinned-${keyOf(a)}"]`);
+  return true;
+}
+
+function sessionLabel(id) {
+  const s = sessions.byId(id);
+  return s?.title || s?.profile_name || String(id).slice(0, 8);
+}
+
+function effectText(x) {
+  const n = x.number != null ? `#${x.number}` : '這個帳號';
+  return x.effect === 'join'
+    ? `固定 ${n}（獨立登入）：預設也切到 ${n} 的話，同一帳號會有兩份登入，之後可能有一份被登出`
+    : `固定 ${n}，目前用預設登入：要重開成獨立登入才會留在 ${n}`;
+}
+
+// 「只切換」對 leave 的影響：它們實際上已經跟著預設走，server 會把它們改成「預設」
+const keepNote = computed(() => {
+  const p = pending.value;
+  if (p?.type !== 'pinned') return '';
+  const nums = [...new Set(p.affected.filter((x) => x.effect === 'leave' && x.number != null).map((x) => `#${x.number}`))];
+  return nums.length ? `只切換：不重開；固定 ${nums.join('、')} 但用預設登入的 session 會改成「預設」，之後跟著預設帳號走。` : '';
+});
+
+// 重開後：強制更新 session 列表；正在看的 session 被重開了 → 換到新的 id，舊的讓出終端機 pool
+async function followRestarted(list) {
+  await sessions.refresh({ force: true });
+  const moved = (Array.isArray(list) ? list : []).filter((x) => x && typeof x.from === 'string' && typeof x.to === 'string' && x.to);
+  if (!moved.length) return;
+  const cur = route.name === 'session' ? String(route.params.id) : null;
+  const hit = cur ? moved.find((x) => x.from === cur) : null;
+  if (hit) await router.replace(`/sessions/${hit.to}`).catch(() => {});
+  // terminalPool 帶著 xterm，只在 session 頁用到：動態載入，不拉進側欄的 bundle（同 App.vue 登出時的作法）
+  import('../composables/terminalPool.js')
+    .then((m) => { for (const x of moved) m.release(x.from); })
+    .catch(() => {});
+}
+
+// 重開的結果 → { ok: 成功的說明, problem: 沒重開成功的說明 }。
+// kept：重開不了（project 被刪、指令改了…），server 沒有關掉它，還在跑；其他沒有 to 的是關掉了但沒開回來
+function restartSummary(list) {
+  const arr = Array.isArray(list) ? list : [];
+  const firstWhy = (xs) => xs.map((x) => x?.error).find((m) => typeof m === 'string' && m);
+  const okN = arr.filter((x) => x?.to && !x.error).length;
+  const kept = arr.filter((x) => !x?.to && x?.kept === true);
+  const lost = arr.filter((x) => (!x?.to || x.error) && x?.kept !== true);
+  const problems = [];
+  if (kept.length) {
+    const why = firstWhy(kept);
+    problems.push(`${kept.length} 個重開不了，沒有關掉，還在原本的登入上跑${why ? `（${why}）` : ''}`);
+  }
+  if (lost.length) {
+    const why = firstWhy(lost);
+    problems.push(`${lost.length} 個沒重開成功，已停止${why ? `（${why}）` : ''}`);
+  }
+  return { ok: okN ? `重開了 ${okN} 個 session` : '', problem: problems.join('；') };
+}
+
+// 送回使用者看過的 409 內容：server 重算的不一樣就不動手、再問一次
+function confirmOf(p) {
+  return { from: p.from, affected: p.affected.map((x) => ({ id: x.id, effect: x.effect })) };
+}
+
+function resolvePinned(a, mode) {
+  const p = pending.value;
+  if (busy.value || p?.type !== 'pinned' || p.key !== keyOf(a)) return;
+  const name = accountName(a);
+  pending.value = { ...p, running: mode };
+  return run(keyOf(a), async () => {
+    let r;
+    try {
+      r = await store.switchClaude(a.number, mode, confirmOf(p));
+    } catch (e) {
+      // 切換失敗，但 server 已經把受影響的 session 重開了（不讓它們停在結束狀態）：照樣更新列表、帶到新的 session
+      const restarted = e?.body?.restarted ?? e?.body?.sessions?.restarted;
+      if (Array.isArray(restarted)) {
+        await followRestarted(restarted);
+        const { ok, problem } = restartSummary(restarted);
+        const summary = [ok, problem].filter(Boolean).join('；');
+        if (summary) e.message = `${e.message || '切換失敗'}（${summary}）`;
+      } else {
+        sessions.refresh({ force: true });
+      }
+      throw e;
+    }
+    const restarted = r.sessions?.restarted ?? [];
+    // 先把要顯示的結果算好再換頁：換頁會關掉浮層，結果交給 run 放進 store
+    const head = r.switched ? `已切換到 ${name}` : `${name} 已經是目前帳號`;
+    let out;
+    if (mode !== 'restart') {
+      out = `${head}，固定帳號的 session 沒有重開`;
+    } else {
+      const { ok, problem } = restartSummary(restarted);
+      // 有的沒重開成功：成功訊息照樣給，重開的問題用錯誤色標在這一列
+      out = { text: ok ? `${head}，${ok}` : head, problem };
+    }
+    await followRestarted(restarted);
+    return out;
+  }, null, (e) => askPinned(a, e));
 }
 
 function confirmRemove(a) {
@@ -284,11 +444,19 @@ onMounted(async () => {
     if (side) ro.observe(side);
     if (foot) ro.observe(foot);
   }
+  // 浮層關掉之後才拿到的結果（store 的 notice）：移進浮層顯示，側欄那一行就收掉
+  const n = slot.value.notice;
+  if (n) {
+    if (n.tone === 'error') errorAt.value = { key: 'top', message: n.message };
+    else done.value = n.message;
+    store.clearNotice(props.provider);
+  }
   await nextTick();
   el.value?.focus({ preventScroll: true });
 });
 
 onUnmounted(() => {
+  alive = false;
   // 浮層開著時顯示過的錯誤算看過了，關掉就清；還在進行中（關掉時結果還沒回來）就留著，讓側欄顯示
   if (!store.busy?.startsWith(`${props.provider}:`)) store.clearMutationError(props.provider);
   if (raf) cancelAnimationFrame(raf);
@@ -334,7 +502,7 @@ onUnmounted(() => {
       <div class="ap-body">
         <p class="ap-hint">
           {{ isClaude
-            ? '切換後新開的 session 會用新帳號；執行中的 session 建議重開。'
+            ? '切換後新開的 session 會用新帳號；執行中的 session 建議重開。固定帳號的 session 受影響時會先問你。'
             : '切換後執行中的 Codex 需要重開才會換帳號。' }}
         </p>
         <p v-if="!isClaude && payload && payload.can_switch === false" class="ap-warn">
@@ -362,7 +530,7 @@ onUnmounted(() => {
               <template v-else-if="canSwitch && (isClaude || a.saved !== false)">
                 <span v-if="isBusy('switch', a)" class="ap-busy" role="status">切換中…</span>
                 <button
-                  v-else-if="pending?.type !== 'switch' || pending.key !== keyOf(a)"
+                  v-else-if="!((pending?.type === 'switch' || pending?.type === 'pinned') && pending.key === keyOf(a))"
                   type="button"
                   class="ap-btn go"
                   :data-act="`switch-${keyOf(a)}`"
@@ -388,6 +556,48 @@ onUnmounted(() => {
                 :disabled="!!busy"
                 @click="cancel"
               >取消</button>
+            </div>
+
+            <!-- 切換會影響固定帳號的 session：說明 + 重開並接續對話 / 只切換 / 取消 -->
+            <div
+              v-if="pending?.type === 'pinned' && pending.key === keyOf(a)"
+              class="ap-pinned"
+              role="group"
+              :aria-label="`切換到 ${accountName(a)} 會影響固定帳號的 session`"
+            >
+              <p v-if="pending.changed" class="ap-small warn" role="alert">
+                受影響的 session 跟剛剛不一樣了（可能剛開了新的固定 session，或預設帳號在 CODD 外面被換掉）。什麼都還沒做，請再確認一次。
+              </p>
+              <p class="ap-q">切換到 {{ accountName(a) }} 會影響 {{ pending.affected.length }} 個固定帳號的 session：</p>
+              <ul class="ap-affected">
+                <li v-for="x in pending.affected" :key="x.id" :class="`fx-${x.effect}`">
+                  <span class="ap-sname">{{ sessionLabel(x.id) }}</span>
+                  <span class="ap-effect">{{ effectText(x) }}</span>
+                </li>
+              </ul>
+              <p class="ap-small warn">重開會中斷正在跑的工作。</p>
+              <p v-if="keepNote" class="ap-small">{{ keepNote }}</p>
+              <div class="ap-pinned-actions">
+                <button
+                  type="button"
+                  class="ap-btn go"
+                  :disabled="!!busy"
+                  @click="resolvePinned(a, 'restart')"
+                >{{ pending.running === 'restart' ? '重開中…' : '重開並接續對話' }}</button>
+                <button
+                  type="button"
+                  class="ap-btn"
+                  :disabled="!!busy"
+                  @click="resolvePinned(a, 'keep')"
+                >{{ pending.running === 'keep' ? '切換中…' : '只切換' }}</button>
+                <button
+                  type="button"
+                  class="ap-btn"
+                  :data-cancel="`pinned-${keyOf(a)}`"
+                  :disabled="!!busy"
+                  @click="cancel"
+                >取消</button>
+              </div>
             </div>
 
             <UsageRows v-if="rowsFor(a).length" class="ap-rows" :class="{ 'ap-stale': a.usage_stale }" :rows="rowsFor(a)" />
@@ -703,6 +913,46 @@ onUnmounted(() => {
   overflow-wrap: anywhere;
 }
 .ap-actions .ap-small.warn { flex: 1; }
+
+/* 切換會影響固定帳號的 session */
+.ap-pinned {
+  margin: 6px 0 4px 16px;
+  padding: 8px 0 2px 10px;
+  border-left: 2px solid var(--amber-dim);
+}
+.ap-pinned .ap-q { display: block; }
+.ap-pinned .ap-small { margin: 6px 0 0; }
+.ap-affected {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ap-affected li {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.ap-sname {
+  color: var(--cream);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ap-effect { color: var(--dim); overflow-wrap: anywhere; }
+.ap-affected .fx-join .ap-effect { color: var(--amber-dim); }
+.ap-pinned-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
 
 /* 小按鈕：保留全域的 [ ] 外觀，只縮小 */
 .ap-btn {

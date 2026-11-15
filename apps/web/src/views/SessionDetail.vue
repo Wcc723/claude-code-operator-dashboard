@@ -3,6 +3,7 @@ import { ref, shallowRef, computed, watch, nextTick, onMounted, onBeforeUnmount 
 import { useRouter, RouterLink } from 'vue-router';
 import { api } from '../api.js';
 import { useSessionsStore } from '../stores/sessions.js';
+import { useAccountsStore } from '../stores/accounts.js';
 import * as pool from '../composables/terminalPool.js';
 import TerminalPane from '../components/TerminalPane.vue';
 import KeyBar from '../components/KeyBar.vue';
@@ -10,10 +11,12 @@ import Composer from '../components/Composer.vue';
 import ColorPicker from '../components/ColorPicker.vue';
 import TerminalLinkSheet from '../components/TerminalLinkSheet.vue';
 import { colorHex, colorMeta } from '../colors.js';
+import { sessionAccountInfo } from '../lib/session-account-pref.js';
 
 const props = defineProps({ id: { type: String, required: true } });
 const router = useRouter();
 const store = useSessionsStore();
+const accounts = useAccountsStore();
 
 const COMPOSER_KEY = 'codd.composer';
 // Claude Code 收到「文字 + \r」同一包時會把 \r 當成貼上內容；Enter 要隔一小段時間另外送
@@ -96,6 +99,9 @@ const uptime = computed(() => {
   const end = exited.value ? (ms(s?.exited_at) ?? now.value) : now.value;
   return `${exited.value ? 'RAN' : 'UP'} ${fmtDur(end - start)}`;
 });
+
+// Claude 帳號：固定 #N alias / 預設；account 是 null（不是互動式 claude）就不顯示。alias 從帳號清單查，只顯示 alias 或遮罩過的 email
+const acct = computed(() => sessionAccountInfo(session.value?.account, accounts.claude.payload));
 
 const ctxPct = computed(() => {
   const v = session.value?.context_left_pct;
@@ -453,12 +459,19 @@ onBeforeUnmount(() => {
             <span v-if="cwdTail" class="cwd cwd-tail"><span dir="ltr">{{ cwdTail }}</span></span>
             <span v-if="uptime" class="dot up">{{ uptime }}</span>
             <span v-if="ctxPct != null" class="dot" :class="{ low: ctxPct < 20 }">CTX {{ ctxPct }}%</span>
+            <span
+              v-if="acct"
+              class="dot acct"
+              :class="{ pinned: acct.pinned }"
+              :title="acct.title"
+            ><span class="acct-long">{{ acct.label }}</span><span v-if="acct.pinned" class="acct-short">{{ acct.tag || '固定' }}</span><span class="sr-only">（{{ acct.login }}）</span></span>
           </div>
           <div v-if="promptOpen && (lastPrompt || coarse)" class="popover" role="tooltip">
             <div class="pop-title">{{ title }}</div>
             <div class="pop-label">最近 PROMPT</div>
             <div class="pop-body">{{ lastPrompt || '（尚無紀錄）' }}</div>
             <div v-if="session?.cwd" class="pop-path">{{ session.cwd }}</div>
+            <div v-if="acct" class="pop-acct">CLAUDE 帳號：{{ acct.label }} · {{ acct.login }}</div>
           </div>
         </div>
 
@@ -681,6 +694,15 @@ onBeforeUnmount(() => {
 }
 .line2 > .dot:first-child::before { display: none; }
 .low { color: var(--danger); }
+/* Claude 帳號：固定的用 amber 系，預設的維持暗色；桌面寫完整（固定 #N alias），手機只留 #N */
+.acct {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex: 0 1 auto;
+}
+.acct.pinned { color: var(--amber-dim); }
+.acct-short { display: none; }
 
 .popover {
   position: absolute;
@@ -721,6 +743,12 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   color: var(--dimmer);
   word-break: break-all;
+}
+.pop-acct {
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
 }
 /* 桌面是 hover 開的：滑鼠往下移到終端機時穿過 popover，點擊 / 選取要落在 xterm 上（同側欄的 popover） */
 @media (hover: hover) and (pointer: fine) {
@@ -912,6 +940,11 @@ onBeforeUnmount(() => {
   .cwd-long { display: none; }
   /* 空間不夠時從左邊截掉，保留最後一層資料夾（同側欄的 RTL 作法；內層 dir=ltr 保持字元順序） */
   .cwd-tail { display: inline; direction: rtl; text-align: left; }
+  /* 帳號：固定的只留 #N（完整的在點標頭開的浮層裡），預設的不佔位置 */
+  .acct { flex: none; }
+  .acct:not(.pinned) { display: none; }
+  .acct-long { display: none; }
+  .acct-short { display: inline; }
   .missing { padding: 20px 16px; }
 }
 </style>

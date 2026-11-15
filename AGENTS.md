@@ -11,6 +11,7 @@ Fancy CODD：跑在一台常駐 Mac 上的單人管理介面。用 Google 登入
 | 路徑 | 內容 |
 |---|---|
 | `apps/server` | Express API。`src/routes/`、`src/services/`（auth-gate、terminal-manager、claude-setup、claude-accounts、codex-accounts、bin-resolve…）、`src/db/`（`schema.sql` + `index.js` 的 `migrate()`） |
+| `apps/server`：session 帳號 | `services/terminal-manager.js`（session 的帳號「預設 / 固定 #N」：`buildSpawnCommand` 把開頭的 `claude` 換成 `cswap run N --share-history [--require-session] --`、指令帶 prompt（`hasPromptArg`）時不接續；`spawn` 事前驗證帳號、切換進行中擋固定帳號；`restart` 先驗證再 kill；`checkRespawn` / `respawn` 給切換流程用，`--resume` 接續對話；帳號欄位只在記憶體，API 只露出 `account`）、`claude-switch.js`（`planSwitch` 純函式算出切換會影響哪些固定帳號的 session，`ClaudeSwitchCoordinator` 回 409 `pinned_sessions`，或依 `restart` / `keep` 重開或只切換；`confirm` 跟重算的不一樣就再問）、`claude-accounts.js` 的 `serverConfigDirPinError`、`session-insights.js` 的 `hasTranscript` / `reportedSessionId`（重開時決定接哪個對話） |
 | `apps/server`：artifact 後端 | `services/artifact-repo.js`（SQLite、canvas spec 與回覆 payload 的驗證與限長、草稿的已讀差異 `diffPayload`）、`artifact-frame.js`（frame 文件 + bridge script + sandbox CSP）、`artifact-notifier.js`（提交後等 session 閒置，在終端機打一行 `[CODD]` 通知）、`artifact-mcp.js`（`codd-artifacts` 的 5 個工具）、`mcp-tokens.js`（per-session / host bearer token、`--mcp-config` 與自動允許的 `--settings` 檔）；`routes/artifacts.js`（`/api/artifacts`，經過 `protect`）、`routes/mcp.js`（`/api/mcp`，stateless Streamable HTTP，只收 bearer token + 本機直連）；`terminal-manager.js` 的 `buildSpawnCommand` 負責往 `claude` 指令接 flag |
 | `apps/web` | Vite + Vue 3 SPA（`src/views/`、`src/components/`、`src/stores/`），production 時由 server 提供 `dist/` |
 | `apps/web`：artifact 前端 | `views/ArtifactsList.vue`（`/artifacts`）、`views/ArtifactView.vue`（`/artifact/:id`，standalone 版面）、`components/artifact/`（ArtifactFrame、CanvasBoard、留言、提交）、`lib/artifact-bridge.js`（跟 iframe 的 postMessage 協定）、`lib/canvas-viewport.js`（畫布平移縮放）、`stores/artifact-draft.js`（草稿與提交） |
@@ -56,6 +57,10 @@ node scripts/channel-cli.js status           # channel 擴充狀態（唯讀）
 
 - **不要切換真實帳號**：不要執行 `cswap switch|add|remove|run|purge`、`codex login`、`codex logout`，也不要呼叫 `POST /api/accounts/claude/switch`、`POST /api/accounts/codex/switch`、`POST /api/accounts/codex/save-current`、`DELETE /api/accounts/codex/:id`。`codex logout` 會到 OpenAI 撤銷登入。
 - **不要碰憑證**：不要讀、改或印出 `~/.codex/auth.json`、`~/.claude.json`、`~/.claude/` 裡的憑證檔、`~/.fancy-codd/`、`~/.cloudflared/`、`/Library/LaunchDaemons/com.cloudflare.cloudflared.plist`（ProgramArguments 裡有 tunnel token，`ps` 與 `launchctl print system/com.cloudflare.cloudflared` 也看得到，改用 `pgrep -x cloudflared`）。測試帳號功能時把 `CODEX_HOME`、`CODD_CODEX_VAULT` 指到暫存目錄。
+- **測固定帳號時 `CSWAP_BIN` 一定指到 stub**：固定帳號的 session 會在 PTY 裡執行 `cswap run`，絕不能跑真正的 `cswap run`（在 exec claude 之前就會建 session 目錄、寫 keychain 項目，動到真實帳號的登入）。
+  - 起測試 server 時一定帶 `CSWAP_BIN=<stub>`（stub 的 `list --json` 回假清單、`run` 只印參數或 exec 假的 claude）。只用 `env -i` 不夠：沒有 `CSWAP_BIN` 時 `resolveBin` 還是會到 `~/.local/bin`、`/opt/homebrew/bin` 找到真正的 cswap。
+  - 假 shell 除了確認 `command -v claude` 是 stub，指令開頭是 cswap（固定帳號的指令開頭是 cswap 的絕對路徑，不會經過 `command -v claude`）時還要確認那個路徑是 stub cswap，不是就直接結束。
+  - 不要對常駐的 server（3000 / 真正的 launchd 服務）送帶 `account` 的 `POST /api/terminal/sessions`，也不要在上面重開固定帳號的 session：都會在真實環境跑 `cswap run`。
 - **artifact MCP 的 token 也是憑證**：不要讀或印出 `apps/server/data/mcp-host-token` 與 `apps/server/data/mcp/<id>.json`（`codd-artifacts.settings.json` 不含 token），不要帶真正的 token 呼叫 `/api/mcp`，也不要自己執行 `claude mcp add` 把 host token 寫進人類的 Claude 設定。
 - **測試絕對不要啟動真正的 `claude`**：會用掉人類的帳號額度、觸發 user-level hooks。測 PTY、artifact MCP 或通知時用假的 shell + 假的 claude：
   - 起測試 server 時帶 `SHELL=<假 shell>`（TerminalManager 用 `$SHELL -i -c "<指令>"` 開 session）。假 shell 忽略 `-i`（不讀 `~/.zshrc`，免得 PATH 又被改回真正的 claude），把放了 stub `claude` 的目錄排在 PATH 最前面，確認 `command -v claude` 是那支 stub 才 `exec /bin/sh -c "$1"`，否則直接結束。

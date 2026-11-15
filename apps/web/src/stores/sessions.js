@@ -272,8 +272,9 @@ export const useSessionsStore = defineStore('sessions', {
       } else this.items.unshift(rec);
     },
 
-    async spawn(profileId, size) {
-      const s = await api.spawnSession(profileId, size);
+    // account：'default' 或帳號編號（固定 #N）；不帶 = 預設。見 lib/session-account-pref.js
+    async spawn(profileId, size, account) {
+      const s = await api.spawnSession(profileId, size, account);
       this._upsert(s);
       await this.refresh({ force: true });
       return this.byId(s.id) ?? s;

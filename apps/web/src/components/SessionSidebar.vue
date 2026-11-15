@@ -3,7 +3,9 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import draggable from 'vuedraggable';
 import { useSessionsStore, sessionState, STATE_META } from '../stores/sessions.js';
+import { useAccountsStore } from '../stores/accounts.js';
 import { colorHex, colorMeta } from '../colors.js';
+import { sessionAccountInfo } from '../lib/session-account-pref.js';
 import ColorPicker from './ColorPicker.vue';
 
 const STOPPED_LIMIT = 12;
@@ -11,6 +13,7 @@ const STOPPED_LIMIT = 12;
 const NO_HOOK_AFTER_SEC = 20;
 
 const store = useSessionsStore();
+const accounts = useAccountsStore();
 const route = useRoute();
 const router = useRouter();
 
@@ -108,6 +111,15 @@ function noHook(s) {
 }
 const NO_HOOK_TITLE = '沒收到這個 session 的 hook 回報，標題、狀態和最近 prompt 不會更新。'
   + '可能是 hook 安裝前就開的（重開即可），或 hook 沒裝在 claude 讀的設定檔（到 SETUP 檢查）';
+
+// Claude 帳號：固定的 session 在標題旁加小標 #N；預設的不加（hover 卡片裡才寫）
+function acctOf(s) {
+  return sessionAccountInfo(s?.account, accounts.claude.payload);
+}
+function pinTag(s) {
+  const a = acctOf(s);
+  return a?.pinned ? (a.tag || '固定') : '';
+}
 
 function reasonText(s) {
   const r = s.activity?.reason;
@@ -427,9 +439,11 @@ onUnmounted(() => {
               <span class="line1">
                 <span class="lamp" aria-hidden="true">{{ STATE_META[stateOf(s)].glyph }}</span>
                 <span class="title">{{ titleOf(s) }}</span>
+                <span v-if="pinTag(s)" class="pin" aria-hidden="true">{{ pinTag(s) }}</span>
                 <span class="state" :aria-hidden="stateOf(s) === 'unknown' ? 'true' : undefined">{{ STATE_META[stateOf(s)].label }}</span>
                 <span v-if="stateOf(s) === 'unknown'" class="sr-only">UNKNOWN</span>
               </span>
+              <span v-if="pinTag(s)" class="sr-only">{{ acctOf(s).label }}（{{ acctOf(s).login }}）</span>
               <span v-if="s.color" class="sr-only">標記：{{ colorLabel(s) }}</span>
               <span v-if="s.last_prompt" class="sr-only">最近 prompt：{{ s.last_prompt }}</span>
               <span class="line2">
@@ -477,7 +491,9 @@ onUnmounted(() => {
               <span class="line1">
                 <span class="lamp" aria-hidden="true">✕</span>
                 <span class="title">{{ titleOf(s) }}</span>
+                <span v-if="pinTag(s)" class="pin" aria-hidden="true">{{ pinTag(s) }}</span>
               </span>
+              <span v-if="pinTag(s)" class="sr-only">{{ acctOf(s).label }}</span>
               <span v-if="s.color" class="sr-only">標記：{{ colorLabel(s) }}</span>
               <span class="line2">
                 <span class="cwd"><span dir="ltr">{{ shortPath(s) }}</span></span>
@@ -520,6 +536,9 @@ onUnmounted(() => {
         </div>
         <div v-else-if="noHook(popSession)" class="pop-warn">⚠ {{ NO_HOOK_TITLE }}</div>
         <div class="pop-path">{{ popSession.cwd || popSession.cwd_short }}</div>
+        <div v-if="acctOf(popSession)" class="pop-acct" :class="{ pinned: acctOf(popSession).pinned }">
+          {{ acctOf(popSession).label }} · {{ acctOf(popSession).login }}
+        </div>
         <div class="pop-meta">
           <span v-if="popSession.profile_name">{{ popSession.profile_name }}</span>
           <span v-if="popSession.activity?.last_tool">tool {{ popSession.activity.last_tool }}</span>
@@ -720,6 +739,22 @@ onUnmounted(() => {
   color: var(--bone);
   letter-spacing: 0.01em;
 }
+.pin {
+  flex: none;
+  align-self: center;
+  max-width: 6ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 3px;
+  border: 1px solid var(--line-bright);
+  font-size: 10px;
+  line-height: 1.4;
+  letter-spacing: 0.02em;
+  font-variant-numeric: tabular-nums;
+  color: var(--amber-dim);
+}
+.srow.st-ended .pin { color: var(--dimmer); }
 .state {
   flex: none;
   font-size: 10px;
@@ -1107,6 +1142,13 @@ onUnmounted(() => {
   color: var(--dim);
   word-break: break-all;
 }
+.pop-acct {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--dim);
+  overflow-wrap: anywhere;
+}
+.pop-acct.pinned { color: var(--amber-dim); }
 .pop-meta {
   margin-top: 6px;
   display: flex;

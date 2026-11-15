@@ -2,15 +2,22 @@
 // PROJECTS（原 LAUNCH PROFILES）：一個 project = 在哪個資料夾、用什麼指令開 session，外加標記色。
 // 列表直接用 sessions store 的 profiles（跟 + NEW 選單、首頁同一份），改完呼叫 store.loadProfiles() 讓各處同步；
 // 開 session 走 store.spawn（同 NewSessionButton），開完直接進那個 session。
+// 用哪個 Claude 帳號開（預設 / 固定 #N）跟 + NEW 選單共用同一份選擇（AccountPicker，記在這台裝置）。
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { api } from '../api.js';
 import { useSessionsStore, sessionState, STATE_META } from '../stores/sessions.js';
+import { useAccountsStore } from '../stores/accounts.js';
 import { colorHex, colorMeta } from '../colors.js';
 import ProjectForm from '../components/ProjectForm.vue';
 import RefreshButton from '../components/RefreshButton.vue';
+import AccountPicker from '../components/AccountPicker.vue';
+import {
+  accountForProfile, effectiveAccount, newSessionAccountPref, profileCanPin,
+} from '../lib/session-account-pref.js';
 
 const store = useSessionsStore();
+const accounts = useAccountsStore();
 const router = useRouter();
 
 const root = ref(null);
@@ -167,12 +174,24 @@ async function doDelete(p) {
 }
 
 // ───── 開新 session ─────
+// 目前選的帳號（記住的帳號已經不在清單裡 = 預設）
+const chosenAccount = computed(() => effectiveAccount(newSessionAccountPref(), accounts.claude.payload));
+// 選了固定帳號，但這個 project 不能固定（不是互動式 claude、或 env 自己指定了 CLAUDE_CONFIG_DIR）：會用預設開
+function fallsBackToDefault(p) {
+  return chosenAccount.value !== 'default' && !profileCanPin(p);
+}
+function launchLabel(p) {
+  const a = chosenAccount.value;
+  if (a === 'default' || fallsBackToDefault(p)) return `用 ${p.name} 開新 session`;
+  return `用 ${p.name} 開新 session（固定 #${a}）`;
+}
+
 async function launch(p) {
   if (spawningId.value) return;
   spawningId.value = p.id;
   clearRowError(p.id);
   try {
-    const s = await store.spawn(p.id);
+    const s = await store.spawn(p.id, undefined, accountForProfile(p, newSessionAccountPref(), accounts.claude.payload));
     router.push(`/sessions/${s.id}`);
   } catch (e) {
     setRowError(p.id, e.message);
@@ -212,6 +231,8 @@ function stateOf(s) {
     <p class="intro">
       project = 在哪個資料夾、用什麼指令開 session。標記色會被之後新開的 session 繼承（session 也可以各自改色）。
     </p>
+    <!-- 可以固定的 Claude 帳號少於 2 個時不顯示（一律用預設開） -->
+    <AccountPicker class="acct-row" label="開新 session 用的 CLAUDE 帳號" />
 
     <ProjectForm
       v-if="editing === 'new'"
@@ -262,7 +283,8 @@ function stateOf(s) {
               type="button"
               class="primary p-launch"
               :disabled="!!spawningId"
-              :aria-label="`用 ${p.name} 開新 session`"
+              :aria-label="launchLabel(p)"
+              :title="launchLabel(p)"
               @click="launch(p)"
             >{{ spawningId === p.id ? '開啟中…' : '▶ 開新 session' }}</button>
           </div>
@@ -277,6 +299,11 @@ function stateOf(s) {
               :title="`環境變數：${envKeys(p).join(', ')}`"
             >ENV ×{{ envKeys(p).length }}</span>
             <span v-else class="chip dim">NO ENV</span>
+            <span
+              v-if="fallsBackToDefault(p)"
+              class="chip acct-fallback"
+              title="這個 project 的指令不是互動式 claude，或 env 已經指定 CLAUDE_CONFIG_DIR，不能固定帳號：開 session 一律用預設"
+            >用預設帳號</span>
 
             <template v-if="runningOf(p).length">
               <span class="running-label">執行中 {{ runningOf(p).length }}</span>
@@ -337,6 +364,12 @@ function stateOf(s) {
 }
 .new-form {
   margin-bottom: 14px;
+}
+.acct-row {
+  margin: 0 0 16px;
+  padding: 10px 12px;
+  border: 1px dashed var(--line-bright);
+  background: var(--bg-soft);
 }
 .empty {
   display: flex;
@@ -455,6 +488,12 @@ function stateOf(s) {
 .chip.dim {
   color: var(--dimmer);
   border-color: var(--line);
+}
+.chip.acct-fallback {
+  font-family: var(--cjk);
+  letter-spacing: 0.04em;
+  color: var(--amber-dim);
+  border-color: var(--line-bright);
 }
 .running-label {
   color: var(--success);

@@ -1,13 +1,27 @@
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue';
+// 側欄的 + NEW：選 project 開新 session。選單最上面是 Claude 帳號選擇（預設 / 固定 #N，AccountPicker），
+// 只有可以固定的帳號有 2 個以上才出現；選擇記在這台裝置，PROJECTS 頁的開 session 也用同一份。
+import { computed, onMounted, onUnmounted, ref, useId } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { useSessionsStore } from '../stores/sessions.js';
+import { useAccountsStore } from '../stores/accounts.js';
 import { colorHex } from '../colors.js';
+import AccountPicker from './AccountPicker.vue';
+import { accountForProfile, effectiveAccount, newSessionAccountPref, profileCanPin } from '../lib/session-account-pref.js';
 
 const store = useSessionsStore();
+const accounts = useAccountsStore();
 const router = useRouter();
 
+// 目前選的帳號（記住的帳號已經不在清單裡 = 預設）
+const chosen = computed(() => effectiveAccount(newSessionAccountPref(), accounts.claude.payload));
+// 選了固定帳號，但這個 project 不能固定（不是互動式 claude、或 env 自己指定了 CLAUDE_CONFIG_DIR）：會用預設開
+function fallsBackToDefault(p) {
+  return chosen.value !== 'default' && !profileCanPin(p);
+}
+
 const open = ref(false);
+const menuId = useId();
 const spawningId = ref(null);
 const error = ref(null);
 const root = ref(null);
@@ -28,7 +42,7 @@ async function pick(p) {
   spawningId.value = p.id;
   error.value = null;
   try {
-    const s = await store.spawn(p.id);
+    const s = await store.spawn(p.id, undefined, accountForProfile(p, newSessionAccountPref(), accounts.claude.payload));
     close();
     store.setDrawer(false);
     router.push(`/sessions/${s.id}`);
@@ -68,33 +82,41 @@ onUnmounted(() => {
       @click="toggle"
     >+ NEW <span class="caret">▾</span></button>
 
-    <div v-if="open" class="menu" role="menu">
-      <div class="menu-head">PROJECT</div>
+    <div v-if="open" class="menu">
+      <!-- 沒得選（帳號清單不能用、可以固定的帳號少於 2 個）時 AccountPicker 什麼都不畫 -->
+      <AccountPicker class="menu-acct" />
+      <div :id="`${menuId}-head`" class="menu-head">PROJECT</div>
       <p v-if="!store.profiles.length" class="menu-empty">
         // 還沒有 project<br />
         <RouterLink to="/projects" @click="close">建立一個 →</RouterLink>
       </p>
-      <button
-        v-for="p in store.profiles"
-        :key="p.id"
-        type="button"
-        role="menuitem"
-        class="item"
-        :disabled="!!spawningId"
-        @click="pick(p)"
-      >
-        <span class="name">
-          <span class="arrow">{{ spawningId === p.id ? '…' : '▸' }}</span>
-          <!-- project 標記色：新 session 會繼承它，所以選單上先讓人看到 -->
+      <div v-else role="menu" :aria-labelledby="`${menuId}-head`">
+        <button
+          v-for="p in store.profiles"
+          :key="p.id"
+          type="button"
+          role="menuitem"
+          class="item"
+          :disabled="!!spawningId"
+          @click="pick(p)"
+        >
+          <span class="name">
+            <span class="arrow">{{ spawningId === p.id ? '…' : '▸' }}</span>
+            <!-- project 標記色：新 session 會繼承它，所以選單上先讓人看到 -->
+            <span
+              class="dot"
+              :class="{ empty: !colorHex(p.color) }"
+              :style="colorHex(p.color) ? { '--dot': colorHex(p.color) } : null"
+              aria-hidden="true"
+            />{{ p.name }}
+          </span>
+          <span class="cwd">{{ p.cwd }}</span>
           <span
-            class="dot"
-            :class="{ empty: !colorHex(p.color) }"
-            :style="colorHex(p.color) ? { '--dot': colorHex(p.color) } : null"
-            aria-hidden="true"
-          />{{ p.name }}
-        </span>
-        <span class="cwd">{{ p.cwd }}</span>
-      </button>
+            v-if="fallsBackToDefault(p)"
+            class="acct-note"
+          >這個 project 不能固定帳號，會用預設開</span>
+        </button>
+      </div>
       <p v-if="error" class="menu-error">{{ error }}</p>
       <div class="menu-foot">
         <RouterLink to="/projects" @click="close">管理 projects →</RouterLink>
@@ -146,6 +168,11 @@ onUnmounted(() => {
   box-shadow: 0 10px 40px rgba(0, 0, 0, 0.8), 0 0 24px rgba(255, 176, 0, 0.08);
   padding: 6px 0;
   animation: menu-in 110ms ease-out;
+}
+.menu-acct {
+  padding: 4px 12px 10px;
+  margin-bottom: 4px;
+  border-bottom: 1px dashed var(--line-bright);
 }
 .menu-head {
   padding: 4px 12px 6px;
@@ -213,6 +240,14 @@ onUnmounted(() => {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.acct-note {
+  padding-left: 29px;
+  font-family: var(--cjk);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--amber-dim);
+  white-space: normal;
 }
 
 .menu-empty {

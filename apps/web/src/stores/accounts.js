@@ -24,6 +24,9 @@ function emptySlot() {
     // 最後一次 mutation 失敗：{ tag, message, at }。放 store 不放浮層：浮層在切換中被關掉（點外面、換頁、drawer 收起）
     // 或重開時，錯誤還找得到。下一次 mutation 開始、或使用者看過（浮層關閉 / 側欄按掉）就清掉
     mutationError: null,
+    // 浮層已經關掉才拿到的操作結果：{ message, tone: 'ok' | 'error', at }。例如「重開並接續對話」把正在看的 session
+    // 換成新的 id（換頁會關浮層），或手機 drawer 收起來。側欄用量面板顯示（可以按掉），下次打開浮層時移進浮層
+    notice: null,
   };
 }
 
@@ -35,11 +38,17 @@ const inflight = { claude: null, codex: null };   // { refresh, promise }
 // 每次 mutation（切換 / 存檔 / 改名 / 移除）前後各 +1：mutation 之前發出的 poll 帶回來的是舊資料，回來時直接丟掉
 const epochs = { claude: 0, codex: 0 };
 
-// mutation 的回應 = { ok, switched, ...GET payload }；只留 payload
+// mutation 的回應 = { ok, switched, sessions?, ...GET payload }；只留 payload
 function stripMeta(res) {
   if (!res || typeof res !== 'object' || !Array.isArray(res.accounts)) return null;
-  const { ok, switched, ...payload } = res;
+  const { ok, switched, sessions, ...payload } = res;
   return payload;
+}
+
+// 切換 Claude 帳號時 server 回 409 pinned_sessions：有固定帳號的 session 會受影響，server 什麼都沒做，
+// 等使用者選要重開還是只切換。這不算失敗：不記 mutationError，err.body（from / to / affected）原樣丟給呼叫端
+export function isPinnedSessionsError(e) {
+  return e?.status === 409 && e?.body?.code === 'pinned_sessions';
 }
 
 export const useAccountsStore = defineStore('accounts', {
@@ -142,7 +151,8 @@ export const useAccountsStore = defineStore('accounts', {
       return Promise.all(kinds.map((k) => this._fetch(k, { refresh: true })));
     },
 
-    async _mutate(kind, tag, call) {
+    // question(e) 回 true：這個錯誤其實是 server 在問問題（什麼都沒做），不記錯誤、不重抓，直接丟給呼叫端
+    async _mutate(kind, tag, call, { question = null } = {}) {
       if (this.busy) throw new Error('另一個操作還在進行中');
       this.busy = `${kind}:${tag}`;
       this[kind].mutationError = null;
@@ -152,6 +162,7 @@ export const useAccountsStore = defineStore('accounts', {
         try {
           res = await call();
         } catch (e) {
+          if (question?.(e)) throw e;
           // 失敗也可能做了一半（例如 cswap 切到一半逾時）：重抓一次讓畫面對上實際狀態，錯誤照樣丟給呼叫端顯示
           this[kind].mutationError = { tag, message: e?.message || '操作失敗', at: Date.now() };
           this._fetch(kind, { force: true });
@@ -171,10 +182,28 @@ export const useAccountsStore = defineStore('accounts', {
       if (this[kind]) this[kind].mutationError = null;
     },
 
-    // 回傳 { from, to }（已經是目前帳號時 server 回 switched:null）
-    async switchClaude(number) {
-      const res = await this._mutate('claude', `switch:${number}`, () => api.switchClaudeAccount(number));
-      return res?.switched ?? null;
+    setNotice(kind, message, tone = 'ok') {
+      if (!this[kind] || !message) return;
+      this[kind].notice = { message: String(message), tone: tone === 'error' ? 'error' : 'ok', at: Date.now() };
+    },
+
+    clearNotice(kind) {
+      if (this[kind]) this[kind].notice = null;
+    },
+
+    // sessions：'restart' | 'keep' | 不帶；confirm：409 給的 { from, affected }（見 api.switchClaudeAccount）。
+    // 回傳 { switched, sessions }：switched = { from, to }（已經是目前帳號時 server 回 null）；
+    // sessions = { mode, restarted: [{ from, to, kept?, error? }] }（有處理固定帳號的 session 時才有）。
+    // 有固定帳號的 session 會受影響且沒帶 sessions（或 confirm 跟 server 重算的不一樣）→ throw，
+    // err.status 409、err.body.code 'pinned_sessions'（isPinnedSessionsError；不一樣時 err.body.changed）
+    async switchClaude(number, sessions, confirm) {
+      const res = await this._mutate(
+        'claude',
+        `switch:${number}`,
+        () => api.switchClaudeAccount(number, sessions, confirm),
+        { question: isPinnedSessionsError },
+      );
+      return { switched: res?.switched ?? null, sessions: res?.sessions ?? null };
     },
 
     async switchCodex(id) {

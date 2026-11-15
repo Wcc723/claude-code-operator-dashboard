@@ -9,7 +9,7 @@
 | 🖥️ Sessions | 側欄列出這個 app 開的 Claude Code session（狀態燈、拖曳排序、Alt+1..9），每個 session 可各自設標記色 |
 | 📁 Projects | 開 session 的設定（資料夾 + 指令 + env），可設預設標記色，新開的 session 會繼承 |
 | 🛰️ Station | 常駐 agent 的基地台：Identity / Skills / Agents / Tasks / Memory / Kanban 合在一頁，用分頁切換 |
-| 📊 用量與帳號 | 側欄底部顯示 Claude（cswap）與 Codex 的週用量，可展開看所有帳號並一鍵切換 |
+| 📊 用量與帳號 | 側欄底部顯示 Claude（cswap）與 Codex 的週用量，可展開看所有帳號並一鍵切換；開 session 時可以固定用某個 Claude 帳號，切換預設帳號不影響它 |
 | 🖼️ Artifacts | Claude 透過 CODD 發布的 HTML 頁面與設計畫布，從 `/artifact/<id>` 開，不受 Claude 帳號切換影響；可留言、作答、貼便利貼、標「選這個」，回覆自動存好，回 session 說一聲 Claude 就讀得到；也可以按提交，自動通知原 session |
 | 📚 Skills | 列出 `$CHANNEL_PATH/.claude/skills/*/SKILL.md`，可線上編輯 frontmatter + body |
 | 🤖 Agents | 列出 `.claude/agents/*.md`，可編輯 |
@@ -225,13 +225,50 @@ npm run tunnel    # cloudflared 起 named tunnel（需先按 configs/cloudflared
 
 | Provider | 資料來源 | 切換方式 |
 |---|---|---|
-| **Claude** | `cswap`（claude-swap）的 `cswap list --json`（server 快取 20 秒） | `cswap switch <編號>`；切換後新開的 session 用新帳號，執行中的建議重開 |
+| **Claude** | `cswap`（claude-swap）的 `cswap list --json`（server 快取 20 秒） | `cswap switch <編號>`；切換後新開的 session 用新帳號，執行中的建議重開（[固定帳號的 session](#固定帳號的-session) 不跟著換） |
 | **Codex** | `codex app-server` 的 `account/rateLimits/read`（目前帳號 60 秒、其他帳號 10 分鐘探測一次） | 本機帳號庫：把每個帳號的 `auth.json` 存在 `~/.fancy-codd/codex-accounts/`（目錄 0700、檔案 0600），切換時先把目前帳號存回帳號庫、備份原檔，再原子替換 `~/.codex/auth.json` |
 
 - 沒裝 `cswap` 時退回 statusline 回報的目前帳號週用量，並提示安裝；沒裝 Codex CLI 時 CODEX 區塊自動隱藏。
 - **加入第二個 Codex 帳號**：先在面板按「加入帳號庫」存下目前帳號，再到主機上執行 `codex login`（沒有瀏覽器就用 `codex login --device-auth`）登入另一個帳號，回到面板按 ↻ 後再按「加入帳號庫」。**不要先跑 `codex logout`**：它會到 OpenAI 撤銷目前的登入，帳號庫裡存的那份也會跟著失效。
 - 任何 API 回應、log、錯誤訊息都不含 token；畫面預設只顯示 alias 或遮罩過的 email（完整 email 只在滑鼠提示裡）。
 - server 可能由 launchd 啟動、PATH 不完整，所以會依序找 `CSWAP_BIN` / `CODEX_BIN` → PATH → `~/.local/bin` → `/opt/homebrew/bin` → `/usr/local/bin`（Codex 另找 Codex.app / ChatGPT.app 內附的 CLI）。其他選填環境變數見 `.env.example`（`CODEX_HOME`、`CODD_CODEX_VAULT`）。
+
+## 固定帳號的 session
+
+開新 session 時（側欄的 **+ NEW** 選單、PROJECTS 頁的開 session 按鈕、首頁的 LAUNCH）可以選這個 session 用哪個 Claude 帳號，這台裝置會記住上次的選擇。沒有 cswap、或可以固定的帳號少於兩個時不會出現選項，一律用預設；記住的是固定帳號但現在用不了（帳號清單讀不到、帳號不在了）時，選項的位置會寫一行「會用預設開」。
+
+| 選項 | 用哪份登入 | 在側欄切換預設帳號時 |
+|---|---|---|
+| **預設** | 預設登入（`~/.claude`） | 跟著換（原本的行為） |
+| **固定 #N**（開的時候 #N 不是預設帳號） | `cswap run N --share-history --require-session`：cswap 的 session 模式（獨立登入：自己的 `CLAUDE_CONFIG_DIR` 與 keychain 項目） | 不受影響，所以 claude.ai 連接器（帳號層級的 MCP）不會中途失效。只有把預設也切到 #N 時會先問你（見下面） |
+| **固定 #N**（開的時候 #N 就是預設帳號） | `cswap run N --share-history`：cswap 直接用預設登入開（同一個帳號不建第二份登入） | 它跑在預設登入上，所以預設切走時會跟著換；CODD 會先問你要不要把它重開成獨立登入 |
+
+- **對話紀錄共用**：`--share-history` 把 session 目錄的 `projects/`、`history.jsonl` 連到 `~/.claude`，所有帳號看到同一份對話，`--resume` 互通。`settings.json`、`CLAUDE.md`、skills、agents 也是共用的，所以 CODD 的 hooks 與 statusline 照常回報。
+- **切換時的提醒**：在側欄切換預設帳號時，如果會影響固定帳號的 session，CODD 先列出來問你：
+  - 固定 #A、目前用預設登入（開的時候 #A 就是預設帳號）：切走之後它會跟著跑到新帳號，要重開成獨立登入才會留在 #A。
+  - 固定 #B、獨立登入：預設也切到 #B 的話，同一個帳號會有兩份登入，OAuth 的 refresh token 輪替後其中一份之後可能被登出。
+
+  可以選「重開並接續對話」（結束這些 session、切換、再用 `--resume` 接著原本的對話開回來；正在跑的工作會被中斷）、「只切換」（第一種改標成預設，第二種不動）或取消。
+  - 還沒講過話、或在 session 裡 `/clear` 之後還沒講話的，重開時開新對話（不會把清掉的對話接回來）。
+  - project 指令本身帶了 prompt（例如 `claude "幫我看 PR"`）的，重開時開新對話：`--resume` 會把那段 prompt 當成新訊息再送一次。
+  - 重開不了的（project 被刪、指令改了、資料夾不見了）不會被關掉，留在原本的登入上繼續跑，結果裡會寫出來。
+  - 問完之後到按下按鈕之間，受影響的 session 如果變了（另一台裝置剛開了固定帳號的 session、預設帳號在 CODD 外面被換掉），CODD 不會動手，會再問一次。
+  - 正在看的 session 被重開時畫面會換到新的 session，切換結果寫在側欄的用量區（可以按掉）。
+  - 切換進行中不能開固定帳號的 session（會請你等切換完成），預設帳號的照常。
+- session 標頭顯示「固定 #N」或「預設」，滑鼠移上去看是獨立登入還是目前用預設登入；側欄裡固定的 session 有 `#N` 小標。
+- session 選單的「重開」沿用原本的帳號選擇，對話不續接（開新的）。帳號已經不能固定（例如被移除）時會直接報錯，舊的 session 不會先被關掉。
+
+限制：
+
+- API key 帳號不能固定（cswap 的 session 模式不支援）。
+- project 的指令要是互動式的 `claude …`。project 的環境變數有 `CLAUDE_CONFIG_DIR`、`CLAUDE_SECURESTORAGE_CONFIG_DIR`，或 `ANTHROPIC_API_KEY`、`ANTHROPIC_AUTH_TOKEN`、`CLAUDE_CODE_OAUTH_TOKEN` 這類會蓋掉帳號登入的變數時不能固定（claude 會改用它們指定的設定或憑證，不是 #N）。
+- CODD 的 server 自己用 `CLAUDE_CONFIG_DIR` 指到 `~/.claude` 以外的資料夾時不能固定：cswap 判斷「誰是預設帳號」的依據會跟 CODD 不一致。
+- `claude` 要在 PATH 上：固定帳號由 cswap 找 `claude` 來執行，不會經過 shell 的 alias。只靠 alias 的話，固定帳號的 session 會印 `'claude' was not found on PATH` 後結束（預設帳號的不受影響）。
+- cswap 會在終端機印出含完整 email 的訊息：session 模式是 `Launching Account-N (email) [session mode]`，#N 剛好是預設帳號時是 `Account-N (email) is already the active default login`，`--require-session` 拒絕時的錯誤訊息也有。這些是 cswap 自己的輸出，CODD 擋不掉，session log 裡也會留著。
+- `cswap auto`（自動切換）與在主機終端機直接跑 `cswap switch` 都不經過 CODD，不會有上面的提醒。CODD 開固定 session 時用的帳號清單最多舊 5 秒，在這幾秒內從外面換掉預設帳號，這個 session 記下的「獨立登入 / 預設登入」可能是錯的，之後 CODD 自己切換時的提醒也會跟著錯；遇到這種情況，把那個 session 重開一次就會重新判斷。
+- 預設登入不是 cswap 存過的帳號時（例如在 claude 裡 `/login` 了新帳號、還沒 `cswap add`），CODD 不知道目前的預設帳號是誰，切換時只會提醒「固定 #N（獨立登入）、預設也切到 #N」這一種。
+- session 選單的「OPEN IN TERMINAL.APP」跑的是 project 原本的指令，用的是預設帳號。
+- 帳號選擇只放在記憶體，跟 session 同生命週期（server 重啟後 session 本來就都不在了）。
 
 ## Artifact（HTML 頁面與設計畫布）
 
