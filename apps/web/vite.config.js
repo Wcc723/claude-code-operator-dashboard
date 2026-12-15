@@ -22,6 +22,12 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [vue()],
     envDir: rootDir,
+    resolve: {
+      // vuedraggable 只有 UMD 版，裡面用 require('vue')。Vite 6 起 require 走 package 的 "require" 條件，
+      // 會多打包 vue.cjs.prod.js 外殼與模板編譯器（約 +94 KB），執行時還會註冊編譯器。
+      // 這裡固定解析成 ESM runtime 版，dev 的預打包也跟著變小。
+      alias: [{ find: /^vue$/, replacement: 'vue/dist/vue.runtime.esm-bundler.js' }],
+    },
     define: {
       'import.meta.env.VITE_GOOGLE_CLIENT_ID': JSON.stringify(clientId),
     },

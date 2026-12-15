@@ -10,13 +10,13 @@
     "migrate": "node src/db/migrate.js"
   },
   "dependencies": {
-    "@homebridge/node-pty-prebuilt-multiarch": "^0.12.0",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@homebridge/node-pty-prebuilt-multiarch": "^0.15.0",
+    "@modelcontextprotocol/sdk": "^1.32.2",
     "better-sqlite3": "^12.10.0",
     "cookie-parser": "^1.4.7",
     "dotenv": "^16.4.5",
-    "express": "^4.21.0",
-    "google-auth-library": "^9.14.0",
+    "express": "^4.22.3",
+    "google-auth-library": "^10.9.1",
     "gray-matter": "^4.0.3",
     "jsonwebtoken": "^9.0.2"
   }
