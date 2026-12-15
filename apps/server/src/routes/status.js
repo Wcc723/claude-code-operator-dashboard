@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { enrichList } from './sessions.js';
+import { enrichList, wrap } from './sessions.js';
 
 // 舊版 Pulse 用的相容端點：資料源 = app 自己 spawn 的 PTY sessions，
 // 狀態（last_tool / idle）一律從 SessionInsights 來，不再自己讀 codd-status 目錄。
@@ -23,7 +23,7 @@ function idleSeconds(activity) {
 export function statusRouter(terminal, insights) {
   const router = Router();
 
-  router.get('/', async (req, res) => {
+  router.get('/', wrap(async (req, res) => {
     // 只顯示「活著的」session：running 且未被移除
     const sessions = terminal.list().filter(s => s.status === 'running' && !s.removed);
     const enriched = await enrichList(insights, sessions);
@@ -44,7 +44,7 @@ export function statusRouter(terminal, insights) {
       // 執行最久的排前面（穩定 session 置頂）
       .sort((a, b) => (b.runtime_seconds ?? 0) - (a.runtime_seconds ?? 0));
     res.json({ available: true, items });
-  });
+  }));
 
   return router;
 }

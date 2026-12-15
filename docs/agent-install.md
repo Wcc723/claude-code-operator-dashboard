@@ -31,7 +31,7 @@ agent 要在 repo 裡才讀得到這份文件，所以這幾步由人類先做�
    - 用 token 安裝的 cloudflared 服務會把 token 放在 `/Library/LaunchDaemons/com.cloudflare.cloudflared.plist` 的 ProgramArguments，也會出現在 `launchctl print system/com.cloudflare.cloudflared` 與 `ps` 的指令列。不要 `cat`、`plutil -p`、`grep` 這個 plist，不要執行 `launchctl print system/com.cloudflare.cloudflared`，不要 `ps aux | grep cloudflared`（改用 `pgrep -x cloudflared`）。檢查服務只用 `ls` 與 `sudo launchctl list | grep cloudflared`，排錯只看 `/Library/Logs/com.cloudflare.cloudflared.err.log`（另有 `.out.log`）。
 5. **絕對不要執行**：`cswap switch|add|remove|run|purge`、`codex login`（請人類自己做）、`codex logout`（會到 OpenAI 撤銷登入，帳號庫裡存的副本跟著失效）、`cloudflared tunnel delete`，也不要刪除 `apps/server/data/` 或任何 settings 備份。
 6. **不要把 server 直接開到網路上。** `HOST` 維持 `127.0.0.1`，不要改成 `0.0.0.0`，也不要設定路由器轉 port。對外只能走 Cloudflare Tunnel，而且要先加 Access。
-7. **重啟 server 會結束所有執行中的 Claude session**（server 關閉時會終止所有 PTY）。步驟 6 完成後，任何重啟都要先問人類。
+7. **重啟 server 前先問人類**（步驟 6 完成後）。預設由 PTY holder 持有的 session 會活下來、被新的 server 接回，但 `CODD_PTY_HOLDER=0` 開的 session 會中斷（之後可以按「接續對話」）。不要 kill `pty-holder.js` 行程，也不要對常駐 server 呼叫接續 session 的 API（會開真正的 claude）。
 8. **中斷後如何續做**：每一步都可以重跑，也都附「驗證」。重新開始時先跑步驟 0，照決策表跳到第一個沒過的步驟。
 9. CLI 直接用 `node scripts/setup-cli.js …` 與 `node scripts/channel-cli.js …` 執行。改用 `npm run` 的話，`--dry-run`、`--only` 這類 flag 必須寫在 `--` 後面，否則會被 npm 吃掉而腳本照樣執行（`npm run channel install --dry-run` 會變成真的安裝）。channel CLI 的子指令一定要放在第一個參數。
 10. `configs/INSTALL.md` 後半段（channel 級 hook、`STATUS_FILE_PATH`）是舊版說明，跟本文件衝突時以本文件為準。
@@ -109,6 +109,7 @@ else echo "hooks: skip（先做步驟 2）"; fi
 echo "== launchd / tunnel =="
 ls ~/Library/LaunchAgents/com.fancy-codd.server.plist 2>/dev/null || echo "server agent: none"
 launchctl print "gui/$(id -u)/com.fancy-codd.server" 2>/dev/null | grep -E '^\s*(state|pid|last exit code) =' || echo "server agent: not loaded"
+echo "PTY holders running: $(pgrep -f 'apps/server/src/pty-holder.js' | wc -l | tr -d ' ')"   # 每個還在跑的 session 一個；server 停著時也照樣在跑
 ls /Library/LaunchDaemons/com.cloudflare.cloudflared.plist 2>/dev/null || echo "cloudflared service: none"
 pgrep -x cloudflared >/dev/null && echo "cloudflared process: running" || echo "cloudflared process: none"
 ls configs/cloudflared.yml 2>/dev/null || echo "configs/cloudflared.yml: none"
@@ -187,7 +188,7 @@ node -e "require('better-sqlite3');require('@homebridge/node-pty-prebuilt-multia
 
 - 不要加 `--ignore-scripts`：原生模組靠套件自己的 install script 編譯，repo 沒有 postinstall。
 - **驗證**：印出 `native modules ok`。
-- **失敗時**：`gyp ERR!` 或 `No Xcode or CLT version detected` → 回步驟 1 裝 CLT；`NODE_MODULE_VERSION` 不符 → 用之後 launchd 會用的那支 node 執行 `npm rebuild better-sqlite3 @homebridge/node-pty-prebuilt-multiarch`。
+- **失敗時**：`gyp ERR!` 或 `No Xcode or CLT version detected` → 回步驟 1 裝 CLT；`NODE_MODULE_VERSION` 不符 → 用之後 launchd 會用的那支 node 執行 `npm rebuild better-sqlite3`。node-pty（0.15 起）隨套件附 N-API 的預先編譯檔（darwin-arm64 / x64），不用編譯、也不受 node 版本影響；只有在載入失敗時才 `npm rebuild @homebridge/node-pty-prebuilt-multiarch`。
 
 ## 步驟 3：收集資訊並寫入 `.env`
 
@@ -239,12 +240,13 @@ setenv TUNNEL_HOSTNAME "<hostname>"     # 只在本機使用時刪掉這行（�
 | `NODE_ENV` | `production` | 實務上必填。沒有它 server 不提供網頁（只剩 API），cookie 也不加 Secure |
 | `KANBAN_DB_PATH` | repo 內絕對路徑 | 範例檔是 `/path/to/...` 佔位值，不改會啟動失敗。也可以刪掉該行用預設 `apps/server/data/kanban.db` |
 | `STATUS_DIR_PATH` | `~/.claude/codd-status` | 範例檔是 `/Users/you/...` 佔位值，不改的話 hook 寫不進去。也可以刪掉該行用預設值 |
-| `PORT` | 預設 3000 | 被別的程式佔用就換一個，Tunnel 的目標要跟著改 |
+| `PORT` | 預設 3000 | 被別的程式佔用就換一個，Tunnel 的目標要跟著改。之後才改的話，server 重啟後接回來的 session 還記著舊的 artifact MCP 網址（log 會出現 `different MCP URL`），要在 CODD 把那些 session RESTART 才有 artifact 工具 |
 | `HOST` | 預設 `127.0.0.1` | 不要改 |
 | `SESSION_TTL_DAYS` | 預設 7 | 登入有效天數 |
 | `TUNNEL_HOSTNAME` | hostname | 本手冊以它為準：步驟 0 用它做外部檢查，步驟 8、9、12 的 `<hostname>` 都是它。server 也用它組 artifact 連結（沒設 `CODD_PUBLIC_URL` 時是 `https://<hostname>/artifact/<id>`）。只在本機使用時不設，並把 `.env` 裡範例的 `TUNNEL_HOSTNAME=codd.example.com` 刪掉或註解掉（步驟 0 會把範例值當成未設，server 組連結時則會照用） |
 | `CODD_PUBLIC_URL`、`CODD_ARTIFACTS_MCP`、`CODD_ARTIFACTS_AUTO_ALLOW`、`CODD_ARTIFACT_NOTIFY_UNKNOWN`、`CODD_ARTIFACT_MAX_BYTES` | 不用設 | Artifact 的選填設定，預設值就能用。說明見 [README 的 Artifact 段](../README.md#設定env皆選填) |
 | `CSWAP_BIN`、`CODEX_BIN`、`CODEX_HOME`、`CODD_CODEX_VAULT` | 步驟 10 | 選填 |
+| `CODD_PTY_HOLDER`、`CODD_AUTO_RESUME`、`CODD_SESSION_RETENTION_DAYS` | 不用設 | server 重啟時 session 的保留與接續，預設值就能用。說明見 [README 的「server 重啟時的 session」](../README.md#server-重啟時的-session) |
 | `CLAUDE_CONFIG_DIR` | 預設 `~/.claude` | 只有人類本來就用自訂 Claude 設定目錄時才設；會傳給 session，步驟 7 也會改裝到 `$CLAUDE_CONFIG_DIR/settings.json` |
 | `VITE_GOOGLE_CLIENT_ID` | 不要設 | 前端與 server 必須用同一個 Client ID（server 只認 `GOOGLE_CLIENT_ID` 為 audience），設成不同值會登入 401 `Wrong recipient` |
 
@@ -293,12 +295,12 @@ npm run build                             # 產生 apps/web/dist
 grep -lF "$(grep -E '^GOOGLE_CLIENT_ID=' .env | cut -d= -f2)" apps/web/dist/assets/*.js   # 有印出檔名 = Client ID 已編進前端
 ```
 
-試跑用 `.env` 的設定與真正的資料庫，但 port 從 3901 開始找一個沒人用的（環境變數優先於 `.env`），不會撞到已經在跑的 CODD 或人類的 dev server。這是 AGENTS.md「臨時測試用別的 port 與暫存資料庫」的例外：這裡要確認的就是真正的設定能啟動。session log 與 artifact MCP 設定檔的目錄（`CODD_DATA_DIR`）改用暫存的：server 啟動時會清掉那裡殘留的 MCP 設定檔，用真正的目錄會清到正在跑的 CODD 發給 session 的那些。
+試跑用 `.env` 的設定與真正的資料庫，但 port 從 3901 開始找一個沒人用的（環境變數優先於 `.env`），不會撞到已經在跑的 CODD 或人類的 dev server。這是 AGENTS.md「臨時測試用別的 port 與暫存資料庫」的例外：這裡要確認的就是真正的設定能啟動。session log、artifact MCP 設定檔與 PTY holder 的目錄（`CODD_DATA_DIR`）改用暫存的：server 只接手同一個 data 目錄裡的 session，用暫存的就不會碰到正在跑的 CODD 的 session；`CODD_AUTO_RESUME=0` 確保試跑不會自己開 claude。
 
 ```bash
 SMOKE=3901; while lsof -nP -iTCP:"$SMOKE" -sTCP:LISTEN >/dev/null; do SMOKE=$((SMOKE+1)); done
 LOG="${TMPDIR:-/tmp}/codd-smoke.log"
-PORT=$SMOKE CODD_DATA_DIR="${TMPDIR:-/tmp}/codd-smoke-data" node apps/server/src/index.js > "$LOG" 2>&1 & PID=$!
+PORT=$SMOKE CODD_DATA_DIR="${TMPDIR:-/tmp}/codd-smoke-data" CODD_AUTO_RESUME=0 CODD_PTY_HOLDER=0 node apps/server/src/index.js > "$LOG" 2>&1 & PID=$!
 for i in 1 2 3 4 5 6 7 8 9 10; do curl -fsS --max-time 1 "http://127.0.0.1:$SMOKE/api/health" 2>/dev/null && break; sleep 1; done; echo
 curl -s -o /dev/null -w 'GET / -> %{http_code}\n' "http://127.0.0.1:$SMOKE/"
 kill $PID; wait $PID 2>/dev/null; cat "$LOG"
@@ -382,23 +384,26 @@ launchd 給的 PATH 很短，所以 plist 明確補上 node 所在目錄、`~/.l
 PORT=$(grep -E '^PORT=' .env | cut -d= -f2); PORT=${PORT:-3000}
 launchctl print "gui/$(id -u)/com.fancy-codd.server" | grep -E '^\s*(state|pid|last exit code) ='   # state = running
 curl -fsS "http://127.0.0.1:$PORT/api/health"                                                          # {"ok":true}
-tail -n 20 ~/Library/Logs/fancy-codd-server.log                                                        # 有 listening 那行
+tail -n 20 ~/Library/Logs/fancy-codd-server.log                                                        # 有 listening 那行，以及 sessions: PTY holder on
 ```
+
+- **驗證 session 活過重啟（選做，要先問人類）**：請人類在 CODD 開一個 session，記下 `pgrep -f apps/server/src/pty-holder.js | wc -l` 的數字；取得同意後 `launchctl kickstart -k gui/$(id -u)/com.fancy-codd.server`。holder 數量要不變，log 要有 `restored N running`（N ≥ 1），網頁上那個 session 不必重開就能繼續打字。如果 holder 數量變少、session 變成「中斷」，代表 launchd 停 job 時把 holder 一起收掉了，把 log 與 `launchctl print "gui/$(id -u)/com.fancy-codd.server"` 的 state 回報給人類（session 仍可按「接續對話」接回）。
 
 | 日常操作 | 指令 |
 |---|---|
-| 重啟（會結束所有 session，先問人類） | `launchctl kickstart -k gui/$(id -u)/com.fancy-codd.server` |
-| 停止並移除 | `launchctl bootout gui/$(id -u)/com.fancy-codd.server` |
+| 重啟（先問人類；PTY holder 的 session 會留著並自動接回） | `launchctl kickstart -k gui/$(id -u)/com.fancy-codd.server` |
+| 停止並移除（holder 的 session 照常跑，要結束它們見下一列） | `launchctl bootout gui/$(id -u)/com.fancy-codd.server` |
+| 結束所有 session（先問人類） | 在 CODD 逐一 KILL；或 `pkill -TERM -f apps/server/src/pty-holder.js` |
 | 改 `.env` 後 | 重啟 |
 | 改 plist 後 | `bootout` 再 `bootstrap` |
-| 更新程式 | `git pull && npm install && npm run build`，再重啟 |
+| 更新程式 | `git pull && npm install && npm run build`，再重啟。已經在跑的 session 的 holder 繼續用舊版的 `pty-holder.js`；更新說明有寫 holder 協定改版時，先結束所有 session 再重啟 |
 
 - **失敗時**：
   - `Bootstrap failed: 5: Input/output error` → 已經載入過（先問人類，再 `bootout`），或 plist 有誤（看 `plutil -lint`）。
   - 透過 SSH 執行時 `gui/<uid>` 網域不存在 → 主機上沒有登入中的桌面 session，請人類登入主機或開啟自動登入。
   - `state` 不是 running、`last exit code` 非 0 → 看 log，錯誤訊息同步驟 5。
   - log 出現 `Operation not permitted` → repo 或 CHANNEL_PATH 放在 `~/Documents`、`~/Desktop`、`~/Downloads` 或 iCloud 底下，受 macOS 隱私權限制（步驟 0 的 `repo location`、`CHANNEL location` 會顯示 `PROTECTED`）。請人類把資料夾搬到例如 `~/Github`（另一個做法是在系統設定給這支 node「完整磁碟取用權限」，但那等於讓所有用它跑的程式都能讀整台電腦，不建議）。很多地方寫死了絕對路徑，搬完照這個順序補做：
-    1. 問過人類後 `launchctl bootout gui/$(id -u)/com.fancy-codd.server`（會結束所有 session）。
+    1. 問過人類後 `launchctl bootout gui/$(id -u)/com.fancy-codd.server`，再結束所有 session（上表最後一列；holder 的 socket 路徑在 repo 裡，搬家後接不回來）。
     2. 搬的是 repo：在新位置重開 agent，執行步驟 3 的 `setenv KANBAN_DB_PATH "$PWD/apps/server/data/kanban.db"`（資料庫在 repo 裡，已經跟著搬過去）。搬的是 channel：`setenv CHANNEL_PATH "<新路徑>"`，並在 PROJECTS 改掉用到舊路徑的 project。
     3. 重做步驟 6 的產生 plist 與安裝（plist 裡有 repo 路徑）。
     4. 重做步驟 7 的 `install`（hook 與 statusline 指令裡有 repo 路徑）。
@@ -587,7 +592,7 @@ grep -F '[codd-server] artifacts:' ~/Library/Logs/fancy-codd-server.log | tail -
 | 看到 | 原因與處理 |
 |---|---|
 | `/api/mcp -> 404`，log 那行是 `MCP off` | `.env` 有 `CODD_ARTIFACTS_MCP=0`；或 log 有 `artifact MCP disabled`，代表 `apps/server/data/` 寫不進去（看權限、磁碟空間）。修好後請人類同意再重啟 |
-| `/api/mcp -> 404`，log 沒有 `artifacts:` 那行 | server 還在跑更新前的程式。請人類同意後重啟（步驟 6 的「日常操作」，會結束所有 session） |
+| `/api/mcp -> 404`，log 沒有 `artifacts:` 那行 | server 還在跑更新前的程式。請人類同意後重啟（步驟 6 的「日常操作」） |
 | `/api/mcp -> 403` | 請求帶了轉送 header 或不是本機直連，例如 shell 設了 `http_proxy`，curl 經過了 proxy。這個檢查一定要在主機上直接打 `127.0.0.1`（必要時加 `--noproxy '*'`），不要經過 tunnel |
 | Claude 說沒有 `artifact_create` 這類工具 | session 是在 server 更新前開的（重開 session）；project 的指令不是單純的 `claude …`，例如開頭是別的指令、包了一層腳本，或含有 `;`、`&&`、`\|`、`<`、`>`、`#`、`$(`、結尾是 `\`（請人類到 PROJECTS 改成單純的 `claude …`，其他設定放到 project 的 env）；或 `.env` 有 `CODD_ARTIFACTS_MCP=0` |
 | 呼叫 artifact 工具仍然跳出權限詢問 | project 的指令自己已經帶 `--settings`：CODD 為了不蓋掉它，就不加自動允許的設定。請人類在那份 settings 的 `permissions.allow` 加上 `"mcp__codd-artifacts"`，或在詢問時選允許。其他原因：`.env` 有 `CODD_ARTIFACTS_AUTO_ALLOW=0`，或人類的 settings 有 deny 規則 |
@@ -600,7 +605,9 @@ grep -F '[codd-server] artifacts:' ~/Library/Logs/fancy-codd-server.log | tail -
 
 | 症狀 | 原因與處理 |
 |---|---|
-| port 被佔用（`EADDRINUSE`，或 `lsof` 看到別的程式） | `lsof -nP -iTCP:<PORT> -sTCP:LISTEN` 看是誰。不是 CODD 就在 `.env` 換 `PORT`，並同步改 Tunnel 的 Service URL，再重啟 |
+| port 被佔用（`EADDRINUSE`，或 `lsof` 看到別的程式） | log 會有 `[codd-server] listen failed: EADDRINUSE`，server 以 exit 1 結束，launchd 會一直重試。`lsof -nP -iTCP:<PORT> -sTCP:LISTEN` 看是誰。不是 CODD 就在 `.env` 換 `PORT`，並同步改 Tunnel 的 Service URL，再重啟；已經在跑的 session 要 RESTART 才有 artifact 工具（見步驟 3 的 `PORT`） |
+| server 重啟後 session 顯示「中斷」 | holder 也不在了（重開機、登出、holder 被殺），或 session 是用 `CODD_PTY_HOLDER=0` 開的。請人類按「↻ 接續對話」（或側欄的「全部接續」）。接續回「舊的 claude 行程還在跑」時，畫面會問要不要結束它 |
+| 接續回「找不到這段對話的紀錄」 | 那段對話還沒講過話、`/clear` 之後還沒講話，或 transcript 被刪了。改用 RESTART 開新對話 |
 | `npm install` 時 node-pty 或 better-sqlite3 編譯失敗 | 裝 Xcode CLT（步驟 1）；Node 用支援的版本（不要用 21） |
 | `was compiled against a different Node.js version` | 換過 Node。用 launchd 那支 node 跑 `npm rebuild better-sqlite3 @homebridge/node-pty-prebuilt-multiarch`，並重做步驟 6、7 |
 | 開 session 出現 `posix_spawnp failed` | node-pty 的 `spawn-helper` 沒有執行權限或編譯不完整，執行 `npm rebuild @homebridge/node-pty-prebuilt-multiarch` 後重啟 |

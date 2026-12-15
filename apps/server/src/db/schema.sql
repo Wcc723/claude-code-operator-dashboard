@@ -81,3 +81,51 @@ CREATE TABLE IF NOT EXISTS artifact_submissions (
   read_at TEXT,                              -- Claude 用 artifact_read_submissions 讀過的時間
   UNIQUE (artifact_id, seq)
 );
+
+-- ---------- 終端機 session 的持久化（server 重啟後還原 / 接續）----------
+-- 每個 server 行程一列：判斷某個 session 是不是還有「活著的 server」在管（多個 server 共用同一個 DB 時不互相干擾）
+CREATE TABLE IF NOT EXISTS codd_instances (
+  id TEXT PRIMARY KEY,                       -- 隨機 UUID，每次啟動換一個
+  pid INTEGER NOT NULL,
+  data_dir TEXT NOT NULL,                    -- CODD_DATA_DIR（session log、MCP 設定檔、PTY holder 的目錄）
+  started_at TEXT NOT NULL,
+  heartbeat_at TEXT NOT NULL,                -- 每 15 秒更新；太久沒更新 = 那個 server 已經不在
+  stopped_at TEXT                            -- 正常關機時填
+);
+
+CREATE TABLE IF NOT EXISTS terminal_sessions (
+  id TEXT PRIMARY KEY,                       -- PTY id（= CODD_TERMINAL_ID = log 檔名）
+  data_dir TEXT NOT NULL,                    -- 只有同一個 data_dir 的 server 會還原 / 接手這列
+  owner_instance TEXT,                       -- 正在管它的 codd_instances.id
+  profile_id INTEGER,                        -- 不加 FK：project 刪掉後紀錄還在
+  profile_name TEXT,
+  command TEXT NOT NULL,
+  cwd TEXT NOT NULL,
+  status TEXT NOT NULL,                      -- running | exited
+  backend TEXT NOT NULL DEFAULT 'local',     -- local（PTY 在 server 行程裡）| holder（獨立的 PTY holder 行程）
+  pid INTEGER,
+  started_at TEXT NOT NULL,
+  exited_at TEXT,
+  exit_code TEXT,
+  interrupted_at TEXT,                       -- 因為 server 停止 / 崩潰 / holder 不見而結束的時間
+  interrupt_reason TEXT,                     -- crash | shutdown | holder_lost
+  kill_requested INTEGER NOT NULL DEFAULT 0, -- 使用者按了 KILL / 移除（之後結束不算中斷）
+  restart_count INTEGER NOT NULL DEFAULT 0,
+  removed INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  cols INTEGER,
+  rows INTEGER,
+  color TEXT,
+  claude_session_id TEXT,                    -- spawn 時帶的 --session-id / --resume
+  last_reported_session_id TEXT,             -- hook 回報的（/clear 之後會換）；hook 檔不見時的備份
+  claude_config_dir TEXT,                    -- 這個 PTY 的 CLAUDE_CONFIG_DIR（artifact 通知查 registry 用）
+  replaced_by TEXT,                          -- 重開 / 接續後接手的新 id
+  account_mode TEXT NOT NULL DEFAULT 'default',
+  account_number INTEGER,
+  account_isolated INTEGER NOT NULL DEFAULT 0,
+  mcp INTEGER NOT NULL DEFAULT 0,            -- 有沒有掛 artifact MCP
+  resume_attempts INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_terminal_sessions_owner ON terminal_sessions(data_dir, owner_instance);
+CREATE INDEX IF NOT EXISTS idx_terminal_sessions_replaced ON terminal_sessions(replaced_by);

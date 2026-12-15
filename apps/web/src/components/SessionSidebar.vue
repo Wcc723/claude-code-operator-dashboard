@@ -6,6 +6,7 @@ import { useSessionsStore, sessionState, STATE_META } from '../stores/sessions.j
 import { useAccountsStore } from '../stores/accounts.js';
 import { colorHex, colorMeta } from '../colors.js';
 import { sessionAccountInfo } from '../lib/session-account-pref.js';
+import { interruptText, resumeFailText, useResume, useSessionNav } from '../composables/sessionResume.js';
 import ColorPicker from './ColorPicker.vue';
 
 const STOPPED_LIMIT = 12;
@@ -32,11 +33,25 @@ function readStoppedOpen() {
 const currentStopped = computed(() => (currentId.value ? store.stopped.find((s) => s.id === currentId.value) ?? null : null));
 const forceOpen = ref(false);
 watch(() => currentStopped.value?.id ?? null, (id) => { forceOpen.value = !!id; }, { immediate: true });
-const stoppedVisible = computed(() => stoppedOpen.value || forceOpen.value);
+// 有 session 中斷（server 重啟 / 崩潰）：同樣暫時展開，讓「接續」按鈕看得到。
+// 使用者手動收起後就不再自己打開，直到又有新的 session 中斷
+const interruptOpen = ref(false);
+watch(
+  () => store.interruptedSessions.map((s) => s.id).join(','),
+  (key, prev) => {
+    const ids = key ? key.split(',') : [];
+    const before = new Set(prev ? prev.split(',') : []);
+    if (ids.some((id) => !before.has(id))) interruptOpen.value = true;
+    else if (!ids.length) interruptOpen.value = false;
+  },
+  { immediate: true },
+);
+const stoppedVisible = computed(() => stoppedOpen.value || forceOpen.value || interruptOpen.value);
 
 function toggleStopped() {
   stoppedOpen.value = !stoppedVisible.value;
   forceOpen.value = false;
+  interruptOpen.value = false;
   try { localStorage.setItem('codd.stoppedOpen', stoppedOpen.value ? '1' : '0'); } catch {}
 }
 
@@ -133,6 +148,73 @@ async function removeStopped(s) {
     if (currentId.value === s.id) router.replace('/');
   } catch (e) {
     store.error = e.message;
+  }
+}
+
+// ───── 中斷 / 接續 ─────
+function interruptTitle(s) {
+  return interruptText(s);
+}
+
+// 列表連不上 server、但手上還有舊資料：一條低調的提示（完全沒資料時下面的 empty err 會顯示錯誤）
+const offlineShown = computed(() => store.offline && store.items.length > 0);
+
+const nav = useSessionNav();
+const { resumingId, ask: resumeAsk, error: resumeErr, resume, cancelAsk } = useResume();
+const resumingAll = ref(false);
+const resumeBusy = computed(() => resumingAll.value || !!resumingId.value);
+
+// 接續的結果（失敗、部分失敗）：跟標記色的錯誤一樣放在標題下面，一陣子後自己消失
+const resumeFlash = ref('');
+let resumeFlashTimer = null;
+function flashResume(text) {
+  resumeFlash.value = text;
+  clearTimeout(resumeFlashTimer);
+  resumeFlashTimer = setTimeout(() => { resumeFlash.value = ''; }, 10000);
+}
+watch(resumeErr, (v) => { if (v?.text) flashResume(v.text); });
+
+// 成功會換到新的 session（換頁時 App 會關掉手機的 drawer）；要確認時留在側欄
+function resumeStopped(s, opts) {
+  if (resumeBusy.value) return;
+  resumeFlash.value = '';
+  return resume(s.id, opts);
+}
+
+// 失敗的那幾筆：「標題：原因（下一步）」，同樣的原因只列一次，最多列兩種
+function resumeAllFailText(failed) {
+  const lines = [];
+  for (const x of failed) {
+    const s = typeof x?.from === 'string' ? store.byId(x.from) : null;
+    const why = resumeFailText(x?.code, x?.error, { all: true }) || '原因不明';
+    const line = s ? `${titleOf(s)}：${why}` : why;
+    if (!lines.includes(line)) lines.push(line);
+  }
+  const shown = lines.slice(0, 2).join('；');
+  return lines.length > 2 ? `${shown}；…` : shown;
+}
+
+// 全部接續：server 依序開；正在看的那個換到新的 id（同帳號切換後的重開）。
+// 請求可能要好幾秒，期間輪詢可能已經讓 session 頁跟到新的 id（replaced_by watcher），
+// 所以「正在看哪一個」要在送出前記下來，「已接回對話」提示才不會漏掉
+async function resumeAllInterrupted() {
+  if (resumeBusy.value) return;
+  resumingAll.value = true;
+  resumeFlash.value = '';
+  cancelAsk();
+  const viewing = nav.currentId();
+  try {
+    const list = await store.resumeAll();
+    const mine = viewing ? list.find((x) => x?.from === viewing && typeof x.to === 'string' && x.to) : null;
+    if (mine) store.noteResumed(mine.to, true);
+    await nav.followRestarted(list, { refresh: false });
+    // replaced = 已經被別處（另一台裝置、自動接續）接手；busy = 正在別處接續中：都不算失敗
+    const failed = list.filter((x) => !x?.to && x?.code !== 'replaced' && x?.code !== 'busy');
+    if (failed.length) flashResume(`${failed.length} 個沒接續成功：${resumeAllFailText(failed)}`);
+  } catch (e) {
+    flashResume(`全部接續失敗：${e.message}`);
+  } finally {
+    resumingAll.value = false;
   }
 }
 
@@ -354,6 +436,7 @@ onMounted(() => {
 onUnmounted(() => {
   clearInterval(clock);
   clearTimeout(colorErrTimer);
+  clearTimeout(resumeFlashTimer);
   window.removeEventListener('scroll', onAnyScroll, true);
   window.removeEventListener('resize', onResize);
   document.removeEventListener('pointerdown', onDocPointerDown, true);
@@ -380,6 +463,19 @@ onUnmounted(() => {
       >all ›</RouterLink>
     </header>
     <p v-if="colorErr" class="flash" role="alert">// {{ colorErr }}</p>
+    <p v-if="offlineShown" class="offline" role="status">連不上 server，重新連線中…</p>
+    <div v-if="store.loaded && store.resumableInterruptedCount" class="intr-bar" role="group" aria-label="中斷的 session">
+      <span class="intr-text">⚠ {{ store.resumableInterruptedCount }} 個 session 中斷</span>
+      <span class="sep" aria-hidden="true">·</span>
+      <button
+        type="button"
+        class="intr-btn"
+        :disabled="resumeBusy"
+        title="用 claude --resume 依序接回這些 session 的對話"
+        @click="resumeAllInterrupted"
+      >{{ resumingAll ? '接續中…' : '全部接續' }}</button>
+    </div>
+    <p v-if="resumeFlash" class="flash" role="alert">// {{ resumeFlash }}</p>
 
     <div v-if="!store.loaded" class="skeleton" aria-hidden="true">
       <div v-for="n in 3" :key="n" class="sk-row">
@@ -479,35 +575,65 @@ onUnmounted(() => {
           STOPPED <span class="dimmer">({{ store.stopped.length }})</span>
         </button>
         <ul v-if="stoppedVisible" class="rows" role="list">
-          <li v-for="s in stoppedShown" :key="s.id" class="stopped-item">
-            <span v-if="tagHex(s)" class="cbar" :style="{ '--tag': tagHex(s) }" aria-hidden="true" />
-            <RouterLink
-              :to="`/sessions/${s.id}`"
-              class="srow st-ended has-rm"
-              :class="{ current: currentId === s.id }"
-              :aria-current="currentId === s.id ? 'page' : undefined"
-              @click="onRowClick"
-            >
-              <span class="line1">
-                <span class="lamp" aria-hidden="true">✕</span>
-                <span class="title">{{ titleOf(s) }}</span>
-                <span v-if="pinTag(s)" class="pin" aria-hidden="true">{{ pinTag(s) }}</span>
-              </span>
-              <span v-if="pinTag(s)" class="sr-only">{{ acctOf(s).label }}</span>
-              <span v-if="s.color" class="sr-only">標記：{{ colorLabel(s) }}</span>
-              <span class="line2">
-                <span class="cwd"><span dir="ltr">{{ shortPath(s) }}</span></span>
-                <span class="times"><span class="t-up">{{ fmtClock(s.exited_at) }}</span></span>
-              </span>
-            </RouterLink>
-            <button
-              class="rm"
-              type="button"
-              title="從列表移除"
-              :aria-label="`移除 ${titleOf(s)}`"
-              @click="removeStopped(s)"
-            >✕</button>
-          </li>
+          <template v-for="s in stoppedShown" :key="s.id">
+            <li class="stopped-item">
+              <span v-if="tagHex(s)" class="cbar" :style="{ '--tag': tagHex(s) }" aria-hidden="true" />
+              <RouterLink
+                :to="`/sessions/${s.id}`"
+                class="srow st-ended has-rm"
+                :class="{ current: currentId === s.id, intr: s.interrupted && !s.replaced_by, 'has-rs': s.resumable }"
+                :aria-current="currentId === s.id ? 'page' : undefined"
+                @click="onRowClick"
+              >
+                <span class="line1">
+                  <span class="lamp" aria-hidden="true">✕</span>
+                  <span class="title">{{ titleOf(s) }}</span>
+                  <span v-if="pinTag(s)" class="pin" aria-hidden="true">{{ pinTag(s) }}</span>
+                  <span v-if="s.interrupted && !s.replaced_by" class="intr-tag" :title="interruptTitle(s)">中斷</span>
+                </span>
+                <span v-if="s.interrupted && !s.replaced_by" class="sr-only">（{{ interruptTitle(s) }}）</span>
+                <span v-if="pinTag(s)" class="sr-only">{{ acctOf(s).label }}</span>
+                <span v-if="s.color" class="sr-only">標記：{{ colorLabel(s) }}</span>
+                <span class="line2">
+                  <span class="cwd"><span dir="ltr">{{ shortPath(s) }}</span></span>
+                  <span class="times"><span class="t-up">{{ fmtClock(s.exited_at) }}</span></span>
+                </span>
+              </RouterLink>
+              <button
+                v-if="s.resumable"
+                class="rs"
+                type="button"
+                title="接續對話（用 claude --resume 接回同一段對話）"
+                :aria-label="`接續 ${titleOf(s)} 的對話`"
+                :disabled="resumeBusy"
+                @click="resumeStopped(s)"
+              >{{ resumingId === s.id ? '…' : '接續' }}</button>
+              <button
+                class="rm"
+                type="button"
+                title="從列表移除"
+                :aria-label="`移除 ${titleOf(s)}`"
+                :disabled="resumeBusy"
+                @click="removeStopped(s)"
+              >✕</button>
+            </li>
+            <!-- 舊的 claude 行程還在跑（409 old_process_alive）：在這列下面確認 -->
+            <!-- li 保留 listitem 的語意，group 放在裡面那層 -->
+            <li v-if="resumeAsk?.id === s.id" class="ask-item">
+              <div class="ask-box" role="group" :aria-label="`接續 ${titleOf(s)}：舊的 claude 行程還在跑`">
+                <span class="ask-q" role="alert">舊的 claude 行程<template v-if="resumeAsk.pid">（pid {{ resumeAsk.pid }}）</template>還在跑，要結束它再接續嗎？</span>
+                <span class="ask-actions">
+                  <button
+                    type="button"
+                    class="ask-btn go"
+                    :disabled="resumeBusy"
+                    @click="resumeStopped(s, { terminateOld: true })"
+                  >{{ resumingId === s.id ? '接續中…' : '結束並接續' }}</button>
+                  <button type="button" class="ask-btn" :disabled="resumeBusy" @click="cancelAsk">取消</button>
+                </span>
+              </div>
+            </li>
+          </template>
           <li v-if="stoppedMore" class="more">
             <RouterLink to="/sessions" @click="onRowClick">+{{ stoppedMore }} more → ALL SESSIONS</RouterLink>
           </li>
@@ -627,6 +753,53 @@ onUnmounted(() => {
   line-height: 1.5;
   color: var(--danger);
 }
+/* 列表連不上 server：低調的一行，恢復後消失 */
+.offline {
+  margin: -2px 4px 8px;
+  font-family: var(--cjk);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dim);
+}
+.offline::before {
+  content: '○ ';
+  color: var(--amber-dim);
+  animation: lamp-pulse 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .offline::before { animation: none; }
+}
+/* 有 session 中斷：一條「N 個 session 中斷 · 全部接續」 */
+.intr-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 6px;
+  margin: -2px 0 8px;
+  padding: 4px 6px 4px 8px;
+  border: 1px dashed var(--amber-dim);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.intr-text {
+  font-family: var(--cjk);
+  color: var(--amber);
+}
+.intr-btn {
+  padding: 1px 6px;
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+  text-transform: none;
+  color: var(--amber);
+  border-color: var(--amber-dim);
+  white-space: nowrap;
+}
+.intr-btn:hover {
+  background: var(--amber);
+  color: #000;
+}
+.intr-btn:hover::before,
+.intr-btn:hover::after { color: #000; }
 
 .rows {
   list-style: none;
@@ -755,6 +928,19 @@ onUnmounted(() => {
   color: var(--amber-dim);
 }
 .srow.st-ended .pin { color: var(--dimmer); }
+/* 中斷（server 重啟 / 崩潰）：跟一般結束分開，燈號與小標用 amber 系 */
+.srow.st-ended.intr { --st-color: var(--amber-dim); }
+.intr-tag {
+  flex: none;
+  align-self: center;
+  padding: 0 3px;
+  border: 1px solid var(--amber-dim);
+  font-family: var(--cjk);
+  font-size: 10px;
+  line-height: 1.4;
+  letter-spacing: 0.04em;
+  color: var(--amber-dim);
+}
 .state {
   flex: none;
   font-size: 10px;
@@ -882,6 +1068,7 @@ onUnmounted(() => {
 
 .stopped-item { position: relative; }
 .srow.has-rm { padding-right: 36px; }
+.srow.has-rm.has-rs { padding-right: 80px; }
 .rm {
   position: absolute;
   top: 50%;
@@ -903,6 +1090,74 @@ onUnmounted(() => {
   border-color: var(--danger);
   box-shadow: none;
 }
+/* 接續：跟 ✕ 移除並排（列的兄弟元素，點了不會切換 session） */
+.rs {
+  position: absolute;
+  top: 50%;
+  right: 34px;
+  transform: translateY(-50%);
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--line-bright);
+  font-family: var(--cjk);
+  font-size: 11.5px;
+  letter-spacing: 0.04em;
+  text-transform: none;
+  color: var(--amber-dim);
+  opacity: 0.85;
+}
+.rs::before,
+.rs::after { content: none; }
+.stopped-item:hover .rs,
+.rs:focus-visible { opacity: 1; }
+.rs:hover {
+  color: var(--amber);
+  border-color: var(--amber-dim);
+  box-shadow: none;
+}
+.rs:disabled { opacity: 0.4; }
+/* 接續進行中：列 hover 時也維持停用的樣子（.stopped-item:hover 會把 opacity 拉回 1） */
+.stopped-item .rs:disabled,
+.stopped-item .rm:disabled { opacity: 0.4; }
+/* 舊的 claude 還在跑：在那一列下面確認 */
+.ask-item { margin: 0 0 4px 20px; }
+.ask-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 0 6px 10px;
+  border-left: 2px solid var(--amber-dim);
+}
+.ask-q {
+  font-family: var(--cjk);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--amber);
+  overflow-wrap: anywhere;
+}
+.ask-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ask-btn {
+  padding: 1px 6px;
+  font-size: 11.5px;
+  letter-spacing: 0.06em;
+  text-transform: none;
+  color: var(--bone);
+  white-space: nowrap;
+}
+.ask-btn.go {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+.ask-btn.go:hover {
+  background: var(--danger);
+  color: #000;
+}
+.ask-btn.go:hover::before,
+.ask-btn.go:hover::after { color: #000; }
 .more { padding: 6px 4px 2px 30px; font-size: 12px; }
 .more a { border-bottom: none; color: var(--dim); letter-spacing: 0.06em; }
 .more a:hover { color: var(--amber); }
@@ -1077,6 +1332,10 @@ onUnmounted(() => {
   .toggle { min-height: 40px; }
   .rm { width: 40px; height: 40px; opacity: 0.8; }
   .srow.has-rm { padding-right: 48px; }
+  .rs { right: 46px; height: 40px; padding: 0 10px; }
+  .srow.has-rm.has-rs { padding-right: 104px; }
+  .intr-btn,
+  .ask-btn { min-height: 40px; padding: 0 10px; }
 }
 
 /* ───── Popover（teleport 到 body，scoped 仍適用） ───── */

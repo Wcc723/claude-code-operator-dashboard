@@ -45,8 +45,72 @@ export class ArtifactNotifier {
     this.timers = new Map(); // timer → 取消時要做的事（_sleep 用來讓等待中的 promise 收尾）
     this.stopped = false;
     this._order = 0;
-    // server 重啟後 PTY 全部結束：上次沒送出的 pending 不會再有機會送
-    try { repo?.expireStalePending?.(); } catch (e) { console.error('[artifact-notifier] reset pending failed:', e?.message); }
+    // reconcilePending 排過的提交（跑兩次時不重複排）
+    this._queuedSubs = new Set();
+    // 已經打了字、還在等送 Enter 的（stop() 時要同步補送）
+    this._awaitingEnter = new Set();
+    // 上次沒送出的 pending 由 index.js 在 session 還原之後呼叫 reconcilePending() 處理
+    // （PTY holder 持有的 session 活過重啟，它們的通知還送得出去）
+  }
+
+  // server 重啟後：上次留下的 pending 通知，建立者的 session 還活著（holder 接回來的、或接續後的）就重新排隊。
+  // expire：找不到活的 session 時要不要改成 no_session（自動接續還沒跑完時先不要，跑完再對一次）。
+  // isForeign(originId) → true：那是另一個還活著的 server 的 session，不動它的通知。
+  // 等待期限從提交時間算（不因為重啟而重新給 30 分鐘），已經過期的改成 expired
+  reconcilePending({ isForeign = null, expire = true } = {}) {
+    // 關機中（例如自動接續還沒跑完就收到 SIGTERM）：不動 DB，留給下一個 server
+    if (this.stopped) return { requeued: 0, expired: 0 };
+    let rows;
+    try { rows = typeof this.repo?.pendingSubmissions === 'function' ? this.repo.pendingSubmissions() : null; } catch (e) {
+      console.error('[artifact-notifier] list pending failed:', e?.message);
+      rows = [];
+    }
+    if (rows === null) {
+      // repo 沒有新方法（測試替身）：照舊全部失效
+      if (expire) { try { this.repo?.expireStalePending?.(); } catch {} }
+      return { requeued: 0, expired: 0 };
+    }
+    let requeued = 0;
+    let expired = 0;
+    const now = Date.now();
+    for (const { artifact, submission } of rows) {
+      if (submission?.id == null || this._queuedSubs.has(submission.id)) continue;
+      const originId = artifact?.origin_terminal_id ?? null;
+      if (originId && typeof isForeign === 'function') {
+        let foreign = false;
+        try { foreign = !!isForeign(originId); } catch { foreign = false; }
+        if (foreign) continue;
+      }
+      const created = Date.parse(submission?.created_at ?? '');
+      const deadline = Number.isFinite(created) ? created + this.maxWaitMs : now + this.maxWaitMs;
+      if (deadline <= now) {
+        this._final(submission, 'expired', null);
+        expired++;
+        continue;
+      }
+      const rec = this.stopped ? null : this._resolve(originId);
+      if (!rec) {
+        if (expire) { this._final(submission, 'no_session', null); expired++; }
+        continue;
+      }
+      const job = {
+        artifact,
+        submission,
+        originId,
+        sessionLabel: artifact?.origin_label || null,
+        order: ++this._order,
+        deadline,
+        status: 'pending', // DB 已經是 pending
+        reply: () => {},   // 沒有 route 在等結果
+        replied: true,
+      };
+      this._queuedSubs.add(submission.id);
+      const q = this._queue(rec.id);
+      q.jobs.push(job);
+      if (!q.driving) this._pumpSafe(rec.id);
+      requeued++;
+    }
+    return { requeued, expired };
   }
 
   /**
@@ -60,7 +124,9 @@ export class ArtifactNotifier {
     const sessionLabel = (rec && await this._label(rec)) || artifact?.origin_label || null;
 
     if (!notify) return this._final(submission, 'disabled', sessionLabel);
-    if (this.stopped || !rec) return this._final(submission, 'no_session', sessionLabel);
+    if (!rec) return this._final(submission, 'no_session', sessionLabel);
+    // 正在關機：記成 pending，下一個 server 對帳時接手（PTY holder 的 session 會活過重啟）
+    if (this.stopped) return this._final(submission, 'pending', sessionLabel);
 
     return new Promise((resolve) => {
       const job = {
@@ -79,6 +145,7 @@ export class ArtifactNotifier {
         },
         replied: false,
       };
+      if (submission?.id != null) this._queuedSubs.add(submission.id);
       const q = this._queue(rec.id);
       q.jobs.push(job);
       // 前面還有待送的：這則確定要排隊，先標 pending
@@ -87,20 +154,31 @@ export class ArtifactNotifier {
         job.reply('pending');
       }
       // 佇列已經有 driver（正在送、或排了下一輪）就交給它，不另開一條輪詢
-      if (!q.driving) this._pump(rec.id);
+      if (!q.driving) this._pumpSafe(rec.id);
     });
   }
 
   stop() {
     this.stopped = true;
+    // 打了字還沒送 Enter 的：現在同步補送（這時 PTY holder 還連著；之後 server 斷線，session 會活過重啟，
+    // 不補的話輸入框會留著半句通知，跟使用者下一次輸入黏在一起）
+    for (const w of this._awaitingEnter) {
+      w.done = true;
+      try { w.ok = !!this.terminal.write(w.id, Buffer.from('\r', 'utf8')); } catch { w.ok = false; }
+    }
+    this._awaitingEnter.clear();
     for (const [t, onCancel] of this.timers) {
       clearTimeout(t);
       onCancel?.();
     }
     this.timers.clear();
-    // pending 的不再送；還在等結果的 route 回 pending（DB 狀態維持 pending，重啟時會改成 no_session）
+    // 還沒送的不再送：DB 一律留 pending（還沒寫過狀態的也補成 pending），下一個 server 對帳時，
+    // 建立者的 session 還活著（holder 接回）就重新排隊，不在了才改成 no_session
     for (const q of this.queues.values()) {
-      for (const job of q.jobs) job.reply(job.status === 'none' ? 'pending' : job.status);
+      for (const job of q.jobs) {
+        if (job.status === 'none') this._setStatus(job, 'pending');
+        job.reply(job.status);
+      }
     }
     this.queues.clear();
   }
@@ -186,7 +264,12 @@ export class ArtifactNotifier {
     to.jobs.push(...from.jobs);
     to.jobs.sort((a, b) => a.order - b.order);
     from.jobs = [];
-    if (!to.driving) this._pump(toKey);
+    if (!to.driving) this._pumpSafe(toKey);
+  }
+
+  // _pump 是 async、呼叫端不 await：任何沒預料到的 throw 都不能變成 unhandled rejection
+  _pumpSafe(key) {
+    this._pump(key).catch((e) => console.error('[artifact-notifier] pump failed:', e?.message));
   }
 
   // 處理某個 PTY 佇列的第一則；一個佇列同一時間只有一個 driver
@@ -236,8 +319,8 @@ export class ArtifactNotifier {
       q.driving = false;
       return;
     }
-    if (next) this._later(() => this._pump(key), next);
-    else this._pump(key);
+    if (next) this._later(() => this._pumpSafe(key), next);
+    else this._pumpSafe(key);
   }
 
   // → 'done'（這則結束：sent / no_session / expired / failed / skipped）| 'wait'（還要等）| { migrate: 新 PTY id }
@@ -293,10 +376,13 @@ export class ArtifactNotifier {
     try {
       const r1 = this.terminal.write(id, Buffer.from(text, 'utf8'));
       if (!r1) return 'no_session';
-      // 先打字、隔一下再按 Enter：一起送的話 Claude Code 可能把 \r 當成貼上內容的一部分
-      const ok = await this._sleep(SEND_ENTER_DELAY_MS);
-      if (!ok) return 'failed';
-      const r2 = this.terminal.write(id, Buffer.from('\r', 'utf8'));
+      // 先打字、隔一下再按 Enter：一起送的話 Claude Code 可能把 \r 當成貼上內容的一部分。
+      // 這段等待被 stop() 取消（server 關機）時，stop() 會同步補送 Enter
+      const w = { id, done: false, ok: false };
+      this._awaitingEnter.add(w);
+      await this._sleep(SEND_ENTER_DELAY_MS);
+      this._awaitingEnter.delete(w);
+      const r2 = w.done ? w.ok : this.terminal.write(id, Buffer.from('\r', 'utf8'));
       if (!r2) return 'no_session';
       return 'sent';
     } catch (e) {

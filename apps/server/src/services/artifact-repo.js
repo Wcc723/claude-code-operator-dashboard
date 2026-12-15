@@ -1181,6 +1181,9 @@ export class ArtifactRepo {
       setOrigin: p('UPDATE artifacts SET origin_terminal_id = ?, origin_label = ? WHERE id = ? AND deleted_at IS NULL'),
       setNotify: p('UPDATE artifact_submissions SET notify_status = ? WHERE id = ?'),
       expirePending: p("UPDATE artifact_submissions SET notify_status = 'no_session' WHERE notify_status = 'pending'"),
+      pendingSubs: p(`SELECT s.id AS id, s.artifact_id AS artifact_id FROM artifact_submissions s JOIN artifacts a ON a.id = s.artifact_id
+                  WHERE s.notify_status = 'pending' AND a.deleted_at IS NULL ORDER BY s.id ASC LIMIT 500`),
+      reassignOrigin: p('UPDATE artifacts SET origin_terminal_id = ? WHERE origin_terminal_id = ? AND deleted_at IS NULL'),
       markRead: p('UPDATE artifact_submissions SET read_at = ? WHERE artifact_id = ? AND seq = ? AND read_at IS NULL'),
       subsAsc: p(`SELECT ${SUBMISSION_COLUMNS} FROM artifact_submissions WHERE artifact_id = ? AND seq > ?
                   ORDER BY seq ASC LIMIT ?`),
@@ -1486,9 +1489,29 @@ export class ArtifactRepo {
     return this.q.setNotify.run(status, submissionId).changes > 0;
   }
 
-  // server 重啟時 PTY 都已結束：上次留下的 pending 不可能再送出
+  // 所有 session 都不在時（舊行為）：上次留下的 pending 不可能再送出
   expireStalePending() {
     return this.q.expirePending.run().changes;
+  }
+
+  // server 重啟後還在等著送的通知（artifact 沒刪的）：→ [{ artifact: meta, submission }]
+  pendingSubmissions() {
+    const out = [];
+    // toSubmission 的輸出沒有 artifact_id，所以 artifact 用 query 的那一欄找
+    for (const { id, artifact_id: artifactId } of this.q.pendingSubs.all()) {
+      const submission = this.getSubmission(id);
+      const artifact = submission ? this.getMeta(artifactId) : null;
+      if (submission && artifact) out.push({ artifact, submission });
+    }
+    return out;
+  }
+
+  // 接續（--resume 接回同一段對話）之後，舊 session 建立的 artifact 交給新 session：
+  // artifact_list(this_session_only) 與 ?session= 是精確比對 origin id。→ 改了幾個
+  reassignOrigin(oldTerminalId, newTerminalId) {
+    if (typeof oldTerminalId !== 'string' || !oldTerminalId || oldTerminalId.length > 64) return 0;
+    if (typeof newTerminalId !== 'string' || !newTerminalId || newTerminalId.length > 64) return 0;
+    return this.q.reassignOrigin.run(newTerminalId, oldTerminalId).changes;
   }
 
   // seq ASC（order: 'desc' 給提交紀錄列表用）

@@ -6,9 +6,9 @@
 // Claude 切換時有固定帳號的 session 會受影響（server 回 409 pinned_sessions）：在同一列展開說明，
 // 讓使用者選「重開並接續對話」/「只切換」/「取消」（見 SPEC 的 session 帳號 預設 / 固定）。
 import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
-import { useRoute, useRouter } from 'vue-router';
 import { isPinnedSessionsError, useAccountsStore } from '../stores/accounts.js';
 import { useSessionsStore } from '../stores/sessions.js';
+import { useSessionNav } from '../composables/sessionResume.js';
 import UsageRows from './UsageRows.vue';
 import {
   accountName, accountTitle, ageSeconds, dedupeResets, relTime, splitClaudeWindows, usageWindow,
@@ -23,8 +23,6 @@ const emit = defineEmits(['close']); // payload：true = 焦點還給觸發按�
 
 const store = useAccountsStore();
 const sessions = useSessionsStore();
-const route = useRoute();
-const router = useRouter();
 const el = ref(null);
 const headId = `acct-pop-${props.provider}`;
 
@@ -228,18 +226,8 @@ const keepNote = computed(() => {
 });
 
 // 重開後：強制更新 session 列表；正在看的 session 被重開了 → 換到新的 id，舊的讓出終端機 pool
-async function followRestarted(list) {
-  await sessions.refresh({ force: true });
-  const moved = (Array.isArray(list) ? list : []).filter((x) => x && typeof x.from === 'string' && typeof x.to === 'string' && x.to);
-  if (!moved.length) return;
-  const cur = route.name === 'session' ? String(route.params.id) : null;
-  const hit = cur ? moved.find((x) => x.from === cur) : null;
-  if (hit) await router.replace(`/sessions/${hit.to}`).catch(() => {});
-  // terminalPool 帶著 xterm，只在 session 頁用到：動態載入，不拉進側欄的 bundle（同 App.vue 登出時的作法）
-  import('../composables/terminalPool.js')
-    .then((m) => { for (const x of moved) m.release(x.from); })
-    .catch(() => {});
-}
+// （共用版本在 composables/sessionResume.js，側欄的「全部接續」也用它）
+const { followRestarted } = useSessionNav();
 
 // 重開的結果 → { ok: 成功的說明, problem: 沒重開成功的說明 }。
 // kept：重開不了（project 被刪、指令改了…），server 沒有關掉它，還在跑；其他沒有 to 的是關掉了但沒開回來

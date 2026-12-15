@@ -6,7 +6,7 @@
 
 | 模組 | 內容 |
 |---|---|
-| 🖥️ Sessions | 側欄列出這個 app 開的 Claude Code session（狀態燈、拖曳排序、Alt+1..9），每個 session 可各自設標記色 |
+| 🖥️ Sessions | 側欄列出這個 app 開的 Claude Code session（狀態燈、拖曳排序、Alt+1..9），每個 session 可各自設標記色；server 重啟不會中斷 session，真的中斷了（例如重開機）可以一鍵接續對話 |
 | 📁 Projects | 開 session 的設定（資料夾 + 指令 + env），可設預設標記色，新開的 session 會繼承 |
 | 🛰️ Station | 常駐 agent 的基地台：Identity / Skills / Agents / Tasks / Memory / Kanban 合在一頁，用分頁切換 |
 | 📊 用量與帳號 | 側欄底部顯示 Claude（cswap）與 Codex 的週用量，可展開看所有帳號並一鍵切換；開 session 時可以固定用某個 Claude 帳號，切換預設帳號不影響它 |
@@ -114,7 +114,7 @@ flowchart TB
 
 ### 即時終端機資料流（PTY ↔ SSE ↔ xterm.js）
 
-Sessions 模組把一個 launch profile 在後端 spawn 成 PTY（跑 `claude`），輸出走 SSE 推到瀏覽器的 xterm.js，鍵盤輸入則走 POST 回寫 PTY stdin；DELETE 為 soft-delete（從預設列表移除，filter 可顯示）。
+Sessions 模組把一個 launch profile 在後端 spawn 成 PTY（跑 `claude`），輸出走 SSE 推到瀏覽器的 xterm.js，鍵盤輸入則走 POST 回寫 PTY stdin；DELETE 為 soft-delete（從預設列表移除，filter 可顯示）。PTY 預設由每個 session 一個的 PTY holder 行程持有（見下方「server 重啟時的 session」）。
 
 ```mermaid
 sequenceDiagram
@@ -233,6 +233,20 @@ npm run tunnel    # cloudflared 起 named tunnel（需先按 configs/cloudflared
 - 任何 API 回應、log、錯誤訊息都不含 token；畫面預設只顯示 alias 或遮罩過的 email（完整 email 只在滑鼠提示裡）。
 - server 可能由 launchd 啟動、PATH 不完整，所以會依序找 `CSWAP_BIN` / `CODEX_BIN` → PATH → `~/.local/bin` → `/opt/homebrew/bin` → `/usr/local/bin`（Codex 另找 Codex.app / ChatGPT.app 內附的 CLI）。其他選填環境變數見 `.env.example`（`CODEX_HOME`、`CODD_CODEX_VAULT`）。
 
+## server 重啟時的 session
+
+server（Node）崩潰、被 launchd 重啟、部署更新時：
+
+- **預設：session 照常跑。** 每個 session 的 PTY 由一個獨立的小行程（`apps/server/src/pty-holder.js`，PTY holder）持有，不是 server 本身。server 不在的時候 Claude Code 繼續工作、輸出繼續寫進 session log；server 回來後在開始接受連線之前就把它們接回來，id 不變，網頁自動重新連上，畫面從 holder 保留的最後 4 MB 補回。artifact 工具（MCP token）也一起接回。
+- **真的中斷時：一鍵接續對話。** holder 也不在了（重開機、登出、holder 被殺）、或用 `CODD_PTY_HOLDER=0` 改回 in-process 的 session 遇到 server 重啟，session 會顯示成「中斷」。按「↻ 接續對話」會用 `claude --resume <原本的對話>` 開一個新的 session 接回同一段對話（沿用原本的 project、帳號選擇、位置與標記色），原本建立的 artifact 也交給新的 session。側欄有「N 個 session 中斷 · 全部接續」可以一次接回。已經結束的 session（例如自己 `/exit`）只要對話紀錄還在也能接續。
+  - 被打斷的那一輪不一定會自己繼續，Claude 沒接著做的話跟它說一聲「繼續」。正在跑的工具、背景指令、subagent 已經隨舊行程結束。
+  - 指令帶了 prompt 的 project（例如 `claude "幫我…"`）不能接續（會把 prompt 再送一次），只能 RESTART。
+  - 舊的 claude 行程還在（少見：server 被 `kill -9` 時沒收到 hangup）時會先問你要不要結束它；這段對話在別的 claude 行程裡開著（例如你在 Terminal.app 自己 `claude --resume`）時不會接續，免得兩邊同時寫同一份對話紀錄。
+  - 想讓 server 啟動時自動接續：`.env` 加 `CODD_AUTO_RESUME=1`（只接 24 小時內中斷、還沒自動接過的；固定帳號的 session 會跑 `cswap run`）。
+- session 紀錄存在資料庫（`terminal_sessions`），已結束的保留 14 天（`CODD_SESSION_RETENTION_DAYS`），session log 一起清。
+- 同一個資料庫有好幾個 server（例如 `npm run dev` 與常駐的）時，各自只管自己開的 session，不會互相接手或標成中斷；只有在原本的 server 已經不在之後才會被接手。
+- holder 的 socket 在 `apps/server/data/pty/`（目錄 0700、socket 0600，沒有 TCP）。要一次結束所有 session：在 CODD 逐一 KILL，或在主機上 `pkill -TERM -f apps/server/src/pty-holder.js`（holder 會把 SIGTERM 轉給 claude、等它結束）。
+
 ## 固定帳號的 session
 
 開新 session 時（側欄的 **+ NEW** 選單、PROJECTS 頁的開 session 按鈕、首頁的 LAUNCH）可以選這個 session 用哪個 Claude 帳號，這台裝置會記住上次的選擇。沒有 cswap、或可以固定的帳號少於兩個時不會出現選項，一律用預設；記住的是固定帳號但現在用不了（帳號清單讀不到、帳號不在了）時，選項的位置會寫一行「會用預設開」。
@@ -268,7 +282,7 @@ npm run tunnel    # cloudflared 起 named tunnel（需先按 configs/cloudflared
 - `cswap auto`（自動切換）與在主機終端機直接跑 `cswap switch` 都不經過 CODD，不會有上面的提醒。CODD 開固定 session 時用的帳號清單最多舊 5 秒，在這幾秒內從外面換掉預設帳號，這個 session 記下的「獨立登入 / 預設登入」可能是錯的，之後 CODD 自己切換時的提醒也會跟著錯；遇到這種情況，把那個 session 重開一次就會重新判斷。
 - 預設登入不是 cswap 存過的帳號時（例如在 claude 裡 `/login` 了新帳號、還沒 `cswap add`），CODD 不知道目前的預設帳號是誰，切換時只會提醒「固定 #N（獨立登入）、預設也切到 #N」這一種。
 - session 選單的「OPEN IN TERMINAL.APP」跑的是 project 原本的指令，用的是預設帳號。
-- 帳號選擇只放在記憶體，跟 session 同生命週期（server 重啟後 session 本來就都不在了）。
+- 帳號選擇跟 session 一起存在資料庫：server 重啟後接回的、或按「接續對話」開回來的 session 沿用原本的帳號選擇。
 
 ## Artifact（HTML 頁面與設計畫布）
 
@@ -285,7 +299,7 @@ Claude Code 內建的 Artifact 工具發布到 claude.ai，跟著當下登入的
 
 | 參數 | 內容 |
 |---|---|
-| `--mcp-config apps/server/data/mcp/<session id>.json` | 掛上 HTTP MCP server `codd-artifacts`（`http://127.0.0.1:<PORT>/api/mcp`），帶這個 session 專屬的 bearer token。token 只存在 server 記憶體與這個 0600 的設定檔，session 結束就撤銷並刪檔，server 重啟後全部失效 |
+| `--mcp-config apps/server/data/mcp/<session id>.json` | 掛上 HTTP MCP server `codd-artifacts`（`http://127.0.0.1:<PORT>/api/mcp`），帶這個 session 專屬的 bearer token。token 只存在 server 記憶體與這個 0600 的設定檔，session 結束就撤銷並刪檔；server 重啟後只有活下來的（PTY holder 持有的）session 會從設定檔認回 token，其他的全部失效。`PORT` / `HOST` 改了的話，活下來的 session 連不到新的網址，要重開 |
 | `--settings apps/server/data/mcp/codd-artifacts.settings.json` | 內容只有 `permissions.allow: ["mcp__codd-artifacts"]`（不含 token），Claude 呼叫 artifact 工具時不必每次在終端機按同意。profile 指令自己已經有 `--settings` 時不加（避免蓋掉你的設定）；你的 settings 裡的 deny 規則仍然優先 |
 
 - 不想要時：`CODD_ARTIFACTS_MCP=0` 完全不掛（spawn 指令跟沒有這個功能時一樣，已發布的 artifact 仍然看得到）；`CODD_ARTIFACTS_AUTO_ALLOW=0` 照掛，但不帶 `--settings`，工具照 Claude Code 原本的權限設定詢問。改了要重啟 server。

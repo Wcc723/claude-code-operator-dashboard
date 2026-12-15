@@ -60,32 +60,54 @@ export async function enrichRecord(insights, rec) {
   catch (e) { reportEnrichError(e); return basicEnrich(rec); }
 }
 
+// async handler 的錯誤：帶 status 的 4xx（例如接續失敗的 409 / 422）回 { error, code, ...extra }，其他交給全域 error handler
+export function wrap(fn) {
+  return async (req, res, next) => {
+    try {
+      await fn(req, res, next);
+    } catch (e) {
+      if (res.headersSent) return next(e);
+      // 503（cswap 無法使用之類）的訊息是給人看的、不含內部細節：一起回，不要被 production 的 5xx 遮罩蓋掉
+      if (e && Number.isInteger(e.status) && ((e.status >= 400 && e.status < 500) || e.status === 503)) {
+        const extra = e.extra && typeof e.extra === 'object' ? e.extra : {};
+        return res.status(e.status).json({ ...extra, error: e.message, ...(e.publicCode ? { code: e.publicCode } : {}) });
+      }
+      next(e);
+    }
+  };
+}
+
 export function sessionsRouter(terminal, insights) {
   const router = Router();
 
-  router.get('/', async (req, res) => {
+  router.get('/', wrap(async (req, res) => {
     res.json({ items: await enrichList(insights, terminal.list()) });
-  });
+  }));
+
+  // 一次接續所有中斷的 session（server 依序開）。回傳 { restarted: [{ from, to, error, code }] }
+  router.post('/resume-interrupted', wrap(async (req, res) => {
+    res.json(await terminal.resumeInterrupted());
+  }));
 
   // 側欄拖曳排序。body: { ids: [sessionId, ...] }（新順序；沒列到的接在後面），回傳排好的完整列表
-  router.put('/order', async (req, res) => {
+  router.put('/order', wrap(async (req, res) => {
     const ids = req.body?.ids;
     if (!Array.isArray(ids) || ids.length > ORDER_MAX_IDS
       || !ids.every(x => typeof x === 'string' && x.length > 0 && x.length <= 64)) {
       return res.status(400).json({ error: 'ids must be an array of session ids' });
     }
     res.json({ items: await enrichList(insights, terminal.reorder(ids)) });
-  });
+  }));
 
-  router.get('/:id', async (req, res) => {
+  router.get('/:id', wrap(async (req, res) => {
     const s = terminal.get(req.params.id);
     if (!s) return res.status(404).json({ error: 'not found' });
     res.json(await enrichRecord(insights, s));
-  });
+  }));
 
   // 改 session 的屬性。目前只有標記色：body { color: <palette key> | null }（null / '' / 'none' = 清除）。
   // 沒帶 color 視為打錯（例如 Content-Type 不對讓 body 變空），回 400，不要當成「清除顏色」
-  router.patch('/:id', async (req, res) => {
+  router.patch('/:id', wrap(async (req, res) => {
     const body = req.body && typeof req.body === 'object' ? req.body : {};
     if (!Object.hasOwn(body, 'color')) {
       return res.status(400).json({ error: 'nothing to update: color required (palette key or null)' });
@@ -96,7 +118,7 @@ export function sessionsRouter(terminal, insights) {
     const s = terminal.setColor(req.params.id, color);
     if (!s) return res.status(404).json({ error: 'not found' });
     res.json(await enrichRecord(insights, s));
-  });
+  }));
 
   router.get('/:id/log', (req, res) => {
     const tail = Number(req.query.tail || 200);
@@ -165,6 +187,8 @@ export function sessionsRouter(terminal, insights) {
         // 給 client 一秒 read exit 後再 close
         setTimeout(() => res.end(), 1000);
       },
+      // 跟 PTY holder 斷線時中間掉了輸出：關掉這條，client 自動重連、重新拿完整的 catch-up
+      onResync: () => res.end(),
     });
 
     const pingInterval = setInterval(() => {
@@ -227,23 +251,23 @@ export function sessionsRouter(terminal, insights) {
       const s = await terminal.spawn({ profile_id, cols, rows, account });
       res.status(201).json(await enrichRecord(insights, s));
     } catch (e) {
-      res.status(e.status ?? 500).json({ error: e.message });
+      res.status(e.status ?? 500).json({ error: e.message, ...(e.publicCode ? { code: e.publicCode } : {}) });
     }
   });
 
   // KILL：終止 process（status→exited），session 仍留在列表
-  router.post('/:id/kill', async (req, res) => {
+  router.post('/:id/kill', wrap(async (req, res) => {
     const s = await terminal.kill(req.params.id);
     if (!s) return res.status(404).json({ error: 'not found' });
     res.json(await enrichRecord(insights, s));
-  });
+  }));
 
   // DELETE：soft-delete，從預設列表移除（filter 可顯示）。若還在跑會先 kill。
-  router.delete('/:id', async (req, res) => {
+  router.delete('/:id', wrap(async (req, res) => {
     const s = await terminal.remove(req.params.id);
     if (!s) return res.status(404).json({ error: 'not found' });
     res.json(await enrichRecord(insights, s));
-  });
+  }));
 
   // 在 macOS 桌面另開一個 Terminal.app 視窗跑同樣的 command（獨立進程，不關聯既有 PTY）
   router.post('/:id/open-desktop', (req, res) => {
@@ -273,9 +297,20 @@ end tell`;
       if (!s) return res.status(404).json({ error: 'not found' });
       res.json(await enrichRecord(insights, s));
     } catch (e) {
-      res.status(e.status ?? 500).json({ error: e.message });
+      const extra = e?.extra && typeof e.extra === 'object' ? e.extra : {};
+      res.status(e.status ?? 500).json({ ...extra, error: e.message, ...(e.publicCode ? { code: e.publicCode } : {}) });
     }
   });
+
+  // 接續：用 claude --resume 在新的 PTY 接回這個（已結束 / 中斷的）session 的對話。body: { terminate_old?: boolean }
+  // 成功回 201 + 新 session；失敗的 code 見 terminal-manager 的 resume()（running / replaced / busy / switching /
+  // old_process_alive / session_in_use / not_resumable / no_transcript）
+  router.post('/:id/resume', wrap(async (req, res) => {
+    const terminateOld = req.body?.terminate_old === true;
+    const s = await terminal.resume(req.params.id, { terminateOld });
+    if (!s) return res.status(404).json({ error: 'not found' });
+    res.status(201).json(await enrichRecord(insights, s));
+  }));
 
   return router;
 }

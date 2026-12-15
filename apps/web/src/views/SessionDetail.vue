@@ -12,6 +12,7 @@ import ColorPicker from '../components/ColorPicker.vue';
 import TerminalLinkSheet from '../components/TerminalLinkSheet.vue';
 import { colorHex, colorMeta } from '../colors.js';
 import { sessionAccountInfo } from '../lib/session-account-pref.js';
+import { interruptText as interruptReasonText, useResume, useSessionNav } from '../composables/sessionResume.js';
 
 const props = defineProps({ id: { type: String, required: true } });
 const router = useRouter();
@@ -30,6 +31,8 @@ const STATE_META = {
   ended: { icon: '✕', label: 'EXITED' },
 };
 const REASON_LABEL = { permission: 'PERMISSION', question: 'QUESTION', plan: 'PLAN' };
+// 「已接回對話」提示顯示多久
+const RESUMED_NOTICE_MS = 60000;
 
 const coarse = pool.isCoarsePointer();
 
@@ -107,6 +110,22 @@ const ctxPct = computed(() => {
   const v = session.value?.context_left_pct;
   return typeof v === 'number' && Number.isFinite(v) ? Math.round(v) : null;
 });
+
+// ───── 中斷 / 接續 ─────
+// 中斷 = server 停止 / 崩潰而結束（status 仍是 exited，狀態燈照樣是 ended）
+const interruptText = computed(() => {
+  const s = session.value;
+  if (!exited.value || !s?.interrupted) return '';
+  return interruptReasonText(s);
+});
+// 已經被重開 / 接續過：接手的 session（沿著 replaced_by 找到最新的）
+const replacedTo = computed(() => {
+  const to = session.value?.replaced_by;
+  return typeof to === 'string' && to ? store.latestId(to) : null;
+});
+const canResume = computed(() => exited.value && session.value?.resumable === true && !replacedTo.value && !session.value?.removed);
+// 中斷的：「接續對話」是主要按鈕；自己結束的（/exit…）維持 RESTART 為主，接續放旁邊
+const resumeFirst = computed(() => canResume.value && !!interruptText.value);
 
 const exitCode = computed(() => session.value?.exit_code ?? termState.value?.exitInfo?.exitCode ?? null);
 // server 被訊號終止時存成 'signal:15'
@@ -254,33 +273,85 @@ function onDocKeydown(e) {
 }
 
 // ───── 動作 ─────
-const busyAction = ref('');
+// 進行中的動作（重開 / KILL / REMOVE / 開 Terminal.app）以 session id 記：這個元件換 session 時不會重建，
+// 在 A 按了重開後切到 C，C 的按鈕和 replaced_by watcher 不受 A 影響
+const pendingActions = ref(new Map());
+const busyAction = computed(() => pendingActions.value.get(props.id) ?? '');
 const actionError = ref('');
+const nav = useSessionNav();
+const { resumingId, ask: resumeAsk, error: resumeErr, resume: resumeSession, cancelAsk } = useResume();
+const busy = computed(() => !!busyAction.value || resumingId.value === props.id);
+// useResume 一次只接續一個：別的 session 的接續還沒回來時，這裡的接續按鈕先停用（不然按了沒反應）
+const resumeLocked = computed(() => busy.value || !!resumingId.value);
+// 接續的錯誤 / 「舊的 claude 還在跑」只顯示在發生的那個 session 上
+const shownError = computed(() => actionError.value || (resumeErr.value?.id === props.id ? resumeErr.value.text : ''));
+const askHere = computed(() => (resumeAsk.value?.id === props.id ? resumeAsk.value : null));
 
 async function run(name, fn) {
-  if (busyAction.value) return;
-  busyAction.value = name;
+  const id = props.id;
+  if (busy.value) return;
+  pendingActions.value.set(id, name);
   actionError.value = '';
   menuOpen.value = false;
   try {
-    await fn();
+    await fn(id);
   } catch (e) {
-    actionError.value = e?.message || `${name} failed`;
+    // 已經換到別的 session：錯誤不要顯示在那一頁
+    if (props.id === id) actionError.value = e?.message || `${name} failed`;
   } finally {
-    busyAction.value = '';
+    pendingActions.value.delete(id);
   }
 }
 
 function restart() {
-  return run('restart', async () => {
-    const oldId = props.id;
-    const fresh = await store.restart(oldId);
+  return run('restart', async (oldId) => {
+    const origin = nav.currentPath();
+    cancelAsk();
+    let fresh;
+    try {
+      fresh = await store.restart(oldId);
+    } catch (e) {
+      const b = e?.body ?? {};
+      // 已經被別的分頁 / 裝置重開或接續過：換到接手的那個
+      if (e?.status === 409 && b.code === 'replaced' && typeof b.replaced_by === 'string' && b.replaced_by) {
+        await store.refresh({ force: true });
+        await nav.goReplaced(oldId, store.latestId(b.replaced_by), { origin });
+        return;
+      }
+      if (e?.status === 409 && b.code === 'busy') throw new Error('另一個接續 / 重開正在進行，稍後再試一次');
+      throw e;
+    }
     if (!fresh?.id) return;
-    await router.replace(`/sessions/${fresh.id}`);
-    // 舊的已經結束：讓出 pool 的位置
-    pool.release(oldId);
+    // 還在看舊的才換頁；請求期間切到別的 session 就不拉回來。舊的已經結束：goReplaced 會讓出 pool 的位置
+    await nav.goReplaced(oldId, fresh.id, { origin });
   });
 }
+
+// 接續對話：成功就換到新的 session（router.replace + 讓出舊的 pool 位置，見 useResume）
+function resume(opts) {
+  if (resumeLocked.value) return;
+  actionError.value = '';
+  menuOpen.value = false;
+  return resumeSession(props.id, opts);
+}
+
+// 已經被重開 / 接續過：主要動作是到接手的那個（RESTART 一定會被 server 擋下來，409 replaced）
+function goSuccessor() {
+  if (replacedTo.value) router.push(`/sessions/${replacedTo.value}`).catch(() => {});
+}
+
+// 舊的 claude 行程還在跑：使用者同意結束它，帶 terminateOld 再送一次
+function resumeTerminateOld() {
+  return resume({ terminateOld: true });
+}
+
+const resumeNotice = computed(() => {
+  const r = store.lastResumed;
+  if (!r || r.id !== props.id || now.value - r.at > RESUMED_NOTICE_MS) return '';
+  return r.interrupted
+    ? '已接回對話。若 Claude 沒有接著做被中斷的事，跟它說一聲「繼續」。'
+    : '已接回對話。';
+});
 
 function kill() {
   if (!confirm('Kill this session?')) return;
@@ -289,10 +360,9 @@ function kill() {
 
 function remove() {
   if (!confirm('Remove this session?\n（仍在執行的話會先終止）')) return;
-  return run('remove', async () => {
-    const id = props.id;
+  return run('remove', async (id) => {
     await store.remove(id);
-    await router.replace('/');
+    if (props.id === id) await router.replace('/');
     pool.release(id);
   });
 }
@@ -303,12 +373,11 @@ function openDesktop() {
     '[ 確定 ] = 接管：桌面 Terminal 跑、kill 掉 web session、回到首頁\n' +
     '[ 取消 ] = 保留：兩邊都跑（背景同進程繼續、桌面也有一個）'
   );
-  return run('open', async () => {
-    const id = props.id;
+  return run('open', async (id) => {
     await api.openSessionDesktop(id);
     if (takeover) {
       try { await store.kill(id); } catch {}
-      await router.replace('/');
+      if (props.id === id) await router.replace('/');
     }
   });
 }
@@ -365,13 +434,52 @@ watch(
 // stream 收到 exit 時馬上刷新列表，不用等下一輪 poll
 watch(() => termState.value?.exited, (v) => { if (v) store.refresh({ force: true }); });
 
+// 接手的 session 是不是接回了同一段對話（claude --resume），而不是 RESTART 開的新對話：
+// server 開新對話時帶 --session-id <自己的 id>（claude_session_id === id），接續時帶 --resume <原本的對話 id>
+function continuesConversation(s) {
+  return typeof s?.claude_session_id === 'string' && !!s.claude_session_id && s.claude_session_id !== s.id;
+}
+
+// 正在看的 session 被接續 / 重開了（別的分頁、別台裝置、側欄的「全部接續」、或 server 開機時自動接續）：跟到接手的那個。
+// 只在「看著的時候 replaced_by 從沒有變成有」才跟；點進一個本來就已被取代的舊 session 不強制跳走
+// （列表還沒載入時是 undefined，不算「沒有」）
+watch(
+  [() => props.id, () => (session.value ? (session.value.replaced_by ?? null) : undefined)],
+  async ([id, to], [prevId, prevTo]) => {
+    if (!to || id !== prevId || prevTo !== null) return;
+    // 這個元件自己在重開 / 接續這個 session：那邊會換頁
+    if (busy.value) return;
+    const wasInterrupted = !!session.value?.interrupted;
+    let next = store.latestId(to);
+    if (!store.byId(next)) {
+      // 列表還沒有接手的那個：強制重抓一次
+      await store.refresh({ force: true });
+      if (props.id !== id) return;
+      next = store.latestId(to);
+      if (!store.byId(next)) return; // 接手的也不在了（可能被移除）：留在這裡
+    }
+    if (props.id !== id || next === id) return;
+    // 中斷的 session 被接回對話（自動接續、全部接續）：一樣提示「跟它說一聲『繼續』」
+    if (wasInterrupted && next === to && continuesConversation(store.byId(next))) store.noteResumed(next, true);
+    await router.replace(`/sessions/${next}`).catch(() => {});
+    pool.release(id);
+  },
+);
+
 watch(() => props.id, () => {
   menuOpen.value = false;
   promptOpen.value = false;
   colorOpen.value = false;
   closeLinks('switch');
   actionError.value = '';
+  // 換了 session：上一個的接續錯誤 / 確認不再相關（接續成功換頁時這兩個本來就是空的）
+  resumeErr.value = null;
+  cancelAsk();
 });
+
+function dismissResumeNotice() {
+  store.clearResumed();
+}
 
 // 這頁整頁都是終端機：關掉根元素的 overscroll（下拉重新整理），
 // 在頁首、KeyBar 附近往下拖也不會重新整理；離開這頁就還原成瀏覽器預設
@@ -458,6 +566,11 @@ onBeforeUnmount(() => {
             <span v-if="cwdLabel" class="cwd cwd-long">{{ cwdLabel }}</span>
             <span v-if="cwdTail" class="cwd cwd-tail"><span dir="ltr">{{ cwdTail }}</span></span>
             <span v-if="uptime" class="dot up">{{ uptime }}</span>
+            <span
+              v-if="session?.persistent && !exited"
+              class="dot keep"
+              title="PTY 由獨立的行程持有：server 重新啟動也不會中斷"
+            >持久</span>
             <span v-if="ctxPct != null" class="dot" :class="{ low: ctxPct < 20 }">CTX {{ ctxPct }}%</span>
             <span
               v-if="acct"
@@ -518,16 +631,29 @@ onBeforeUnmount(() => {
             <div v-if="menuOpen" class="menu" role="menu">
               <!-- 窄螢幕（< 900px）：頁首放不下「連結」按鈕，放這裡 -->
               <button type="button" role="menuitem" class="links-item" aria-haspopup="dialog" @click="toggleLinks">⧉ 連結（開啟 / 複製）</button>
-              <button type="button" role="menuitem" :disabled="!!busyAction" title="在 macOS 桌面另開一個 Terminal.app 跑同樣命令" @click="openDesktop">↗ OPEN IN TERMINAL.APP</button>
-              <button type="button" role="menuitem" :disabled="!!busyAction" @click="restart">↻ RESTART</button>
-              <button type="button" role="menuitem" class="m-danger" :disabled="!!busyAction || exited" @click="kill">■ KILL</button>
-              <button type="button" role="menuitem" class="m-danger" :disabled="!!busyAction || session?.removed" @click="remove">✕ REMOVE</button>
+              <button type="button" role="menuitem" :disabled="busy" title="在 macOS 桌面另開一個 Terminal.app 跑同樣命令" @click="openDesktop">↗ OPEN IN TERMINAL.APP</button>
+              <button
+                v-if="canResume"
+                type="button"
+                role="menuitem"
+                :disabled="resumeLocked"
+                title="用 claude --resume 接回同一段對話"
+                @click="resume()"
+              >↻ 接續對話</button>
+              <button v-if="replacedTo" type="button" role="menuitem" @click="goSuccessor">→ 前往接手的 session</button>
+              <button v-else type="button" role="menuitem" :disabled="busy" @click="restart">↻ RESTART<template v-if="canResume">（開新對話）</template></button>
+              <button type="button" role="menuitem" class="m-danger" :disabled="busy || exited" @click="kill">■ KILL</button>
+              <button type="button" role="menuitem" class="m-danger" :disabled="busy || session?.removed" @click="remove">✕ REMOVE</button>
             </div>
           </div>
         </div>
       </header>
 
-      <p v-if="actionError" class="error action-error">{{ actionError }}</p>
+      <p v-if="shownError" class="error action-error">{{ shownError }}</p>
+      <p v-if="resumeNotice" class="resume-notice" role="status">
+        <span class="rn-text">↻ {{ resumeNotice }}</span>
+        <button type="button" class="rn-close" aria-label="關閉提示" title="關閉提示" @click="dismissResumeNotice">✕</button>
+      </p>
 
       <TerminalPane
         :session-id="id"
@@ -536,13 +662,50 @@ onBeforeUnmount(() => {
         @state="onTermState"
       />
 
-      <div v-if="exited" class="exit-banner">
+      <div v-if="exited" class="exit-banner" :class="{ interrupted: !!interruptText }">
         <span class="exit-text">
-          ✕ SESSION EXITED<template v-if="exitText"> · {{ exitText }}</template><template v-if="session?.removed"> · REMOVED</template>
+          <template v-if="interruptText">⚠ {{ interruptText }}</template>
+          <template v-else>✕ SESSION EXITED<template v-if="exitText"> · {{ exitText }}</template></template>
+          <template v-if="session?.removed"> · REMOVED</template>
         </span>
+        <span v-if="replacedTo" class="replaced-note">已由新的 session 接手</span>
         <span class="spacer" />
-        <button type="button" class="primary" :disabled="!!busyAction" @click="restart">↻ RESTART</button>
-        <button v-if="!session?.removed" type="button" class="danger" :disabled="!!busyAction" @click="remove">REMOVE</button>
+        <!-- 已經被重開 / 接續過：主要動作是到接手的那個（這裡再按 RESTART 一定會被擋） -->
+        <template v-if="replacedTo">
+          <button type="button" class="primary" @click="goSuccessor">前往接手的 session →</button>
+          <button v-if="!session?.removed" type="button" class="danger" :disabled="busy" @click="remove">REMOVE</button>
+        </template>
+        <!-- 舊的 claude 行程還在跑（409 old_process_alive）：畫面內確認，不用 window.confirm -->
+        <div v-else-if="askHere" class="resume-ask" role="group" aria-label="舊的 claude 行程還在跑">
+          <span class="ask-q" role="alert">舊的 claude 行程<template v-if="askHere.pid">（pid {{ askHere.pid }}）</template>還在跑，要結束它再接續嗎？</span>
+          <button type="button" class="danger" :disabled="busy" @click="resumeTerminateOld">{{ resumingId === id ? '接續中…' : '結束並接續' }}</button>
+          <button type="button" :disabled="busy" @click="cancelAsk">取消</button>
+        </div>
+        <template v-else>
+          <button
+            v-if="resumeFirst"
+            type="button"
+            class="primary"
+            :disabled="resumeLocked"
+            title="用 claude --resume 接回同一段對話"
+            @click="resume()"
+          >{{ resumingId === id ? '↻ 接續中…' : '↻ 接續對話' }}</button>
+          <button
+            type="button"
+            :class="{ primary: !resumeFirst }"
+            :disabled="busy"
+            :title="canResume ? '開一個新的 claude（新的對話）' : undefined"
+            @click="restart"
+          >↻ RESTART<template v-if="canResume">（開新對話）</template></button>
+          <button
+            v-if="canResume && !resumeFirst"
+            type="button"
+            :disabled="resumeLocked"
+            title="用 claude --resume 接回同一段對話"
+            @click="resume()"
+          >{{ resumingId === id ? '↻ 接續中…' : '↻ 接續對話' }}</button>
+          <button v-if="!session?.removed" type="button" class="danger" :disabled="busy" @click="remove">REMOVE</button>
+        </template>
       </div>
 
       <TerminalLinkSheet
@@ -694,6 +857,13 @@ onBeforeUnmount(() => {
 }
 .line2 > .dot:first-child::before { display: none; }
 .low { color: var(--danger); }
+/* PTY 由獨立行程持有：低調標示，hover 看說明 */
+.keep {
+  font-family: var(--cjk);
+  font-size: 12px;
+  color: var(--dimmer);
+  cursor: help;
+}
 /* Claude 帳號：固定的用 amber 系，預設的維持暗色；桌面寫完整（固定 #N alias），手機只留 #N */
 .acct {
   min-width: 0;
@@ -897,6 +1067,39 @@ onBeforeUnmount(() => {
   border-bottom: 1px solid var(--line);
 }
 
+/* 接續成功的提示：低調、可以關掉（一分鐘後自己消失） */
+.resume-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0;
+  padding: 4px 8px 4px 16px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-soft);
+  font-family: var(--cjk);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--bone);
+}
+.rn-text { flex: 1; min-width: 0; }
+.rn-close {
+  flex: none;
+  width: 32px;
+  height: 28px;
+  padding: 0;
+  border-color: transparent;
+  font-size: 12px;
+  letter-spacing: 0;
+  color: var(--dimmer);
+}
+.rn-close::before,
+.rn-close::after { content: none; }
+.rn-close:hover { color: var(--amber); border-color: var(--line-bright); box-shadow: none; }
+@media (pointer: coarse) {
+  .rn-close { width: 40px; height: 40px; }
+}
+
 /* ───── exited banner ───── */
 .exit-banner {
   flex: none;
@@ -913,7 +1116,30 @@ onBeforeUnmount(() => {
   font-size: 14px;
   letter-spacing: 0.12em;
 }
+.exit-banner.interrupted .exit-text {
+  color: var(--amber-dim);
+  letter-spacing: 0.06em;
+}
+.replaced-note {
+  font-family: var(--cjk);
+  font-size: 13px;
+  letter-spacing: 0.04em;
+  color: var(--dim);
+}
 .spacer { flex: 1; }
+.resume-ask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+.ask-q {
+  font-family: var(--cjk);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--amber);
+  overflow-wrap: anywhere;
+}
 
 .bottom {
   flex: none;
@@ -937,6 +1163,7 @@ onBeforeUnmount(() => {
   .fs { display: none; }
   /* 窄螢幕讓位給路徑 */
   .up { display: none; }
+  .keep { display: none; }
   .cwd-long { display: none; }
   /* 空間不夠時從左邊截掉，保留最後一層資料夾（同側欄的 RTL 作法；內層 dir=ltr 保持字元順序） */
   .cwd-tail { display: inline; direction: rtl; text-align: left; }

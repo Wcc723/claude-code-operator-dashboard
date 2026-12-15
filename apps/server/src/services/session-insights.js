@@ -303,6 +303,30 @@ export class SessionInsights {
     return sid && UUID_RE.test(sid) ? sid : null;
   }
 
+  // 這段 Claude 對話是不是在某個還活著的 claude 行程裡開著（Claude Code 的 session registry <config>/sessions/<pid>.json）。
+  // 接續前用：兩個行程同時寫同一份 transcript 會讓對話分岔。→ 還活著的 pid 陣列（registry 格式未公開，讀不到就是空的）。
+  // 殘留的 registry 檔指向被重用的 pid 時也會列進來，由呼叫端再確認是不是 claude
+  async sessionInUse(terminalId, claudeSessionId) {
+    if (typeof claudeSessionId !== 'string' || !UUID_RE.test(claudeSessionId)) return [];
+    const { hook, sl } = await this._termReports(terminalId);
+    const homes = [this.claudeHome];
+    const configDir = this._configDir(hook, sl);
+    if (configDir && !homes.includes(configDir)) homes.push(configDir);
+    const pids = [];
+    for (const home of homes) {
+      const dir = join(home, 'sessions');
+      // 這個檢查要最新的狀態，不用 3 秒快取
+      const cache = this._registries.get(dir);
+      if (cache) cache.at = 0;
+      const items = await this._loadRegistry(dir);
+      for (const e of items) {
+        if (e.sessionId !== claudeSessionId || !Number.isInteger(e.pid) || e.pid <= 1 || pids.includes(e.pid)) continue;
+        try { process.kill(e.pid, 0); pids.push(e.pid); } catch (err) { if (err?.code === 'EPERM') pids.push(e.pid); }
+      }
+    }
+    return pids;
+  }
+
   // STATUS_DIR/term/<PTY id>.{hook,statusline}.json：檔名用 CODD 的 PTY id，不是 Claude session id，
   // 所以重開接續的 session（claude_session_id 是舊對話的 id、跟 PTY id 不同）一樣讀得到自己的回報
   async _termReports(terminalId) {

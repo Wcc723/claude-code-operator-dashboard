@@ -83,6 +83,15 @@ export const api = {
   killSession: (id) => request(`/terminal/sessions/${id}/kill`, { method: 'POST' }),
   removeSession: (id) => request(`/terminal/sessions/${id}`, { method: 'DELETE' }),
   restartSession: (id) => request(`/terminal/sessions/${id}/restart`, { method: 'POST' }),
+  // 接續對話（claude --resume 開一個新的 PTY 接回同一段對話）：成功回傳新的 session（id 跟舊的不同）。
+  // 失敗時 err.status + err.body.code：409 replaced（body.replaced_by）、409 old_process_alive（body.pid，
+  // 使用者同意後帶 terminateOld: true 再送一次）、409 busy / switching / session_in_use、422 not_resumable / no_transcript
+  resumeSession: (id, { terminateOld = false } = {}) => request(`/terminal/sessions/${id}/resume`, {
+    method: 'POST',
+    body: JSON.stringify(terminateOld ? { terminate_old: true } : {}),
+  }),
+  // 一次接續所有「中斷且可接續」的 session → { restarted: [{ from, to, error, code }] }（to = null 是那個失敗）
+  resumeInterrupted: () => request('/terminal/sessions/resume-interrupted', { method: 'POST' }),
   openSessionDesktop: (id) => request(`/terminal/sessions/${id}/open-desktop`, { method: 'POST' }),
   sendSessionInput: (id, base64) => request(`/terminal/sessions/${id}/input`, {
     method: 'POST',

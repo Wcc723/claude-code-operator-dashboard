@@ -181,6 +181,13 @@ async function logout() {
         :aria-label="`標記色：${currentColorLabel}`"
       />
       <span class="mb-title">{{ pageLabel }}</span>
+      <!-- 列表連不上 server（手機的側欄收在 drawer 裡，看不到那邊的提示）：恢復後消失 -->
+      <span
+        v-if="store.offline && store.items.length"
+        class="mb-off"
+        role="status"
+        title="連不上 server，重新連線中…"
+      >離線<span class="sr-only">：連不上 server，重新連線中</span></span>
       <span v-if="currentState" class="mb-state" :class="`st-${currentState}`">
         <span class="mb-lamp">{{ STATE_META[currentState].glyph }}</span>{{ STATE_META[currentState].label }}
       </span>
@@ -268,6 +275,28 @@ body.codd-standalone::after {
    .nav 的 padding 會蓋掉 .ws 的 padding-top，這裡補回來 */
 .ws.nav {
   padding-top: 8px;
+}
+
+/* 行動版 top bar：連不上 server 的小標 */
+.mb-off {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px dashed var(--amber-dim);
+  font-family: var(--cjk);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--amber-dim);
+}
+.mb-off .sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 /* 行動版 top bar：session 標記色色點（.mobile-bar 的 gap 是 10px，色點要貼近標題） */

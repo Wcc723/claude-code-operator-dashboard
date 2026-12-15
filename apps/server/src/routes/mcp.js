@@ -65,13 +65,22 @@ export function mcpRouter({ tokens, repo, terminal, insights, publicUrl }) {
   });
 
   router.post('/', express.json({ limit: bodyLimit }), async (req, res) => {
-    const server = createArtifactMcpServer({
-      identity: res.locals.mcpIdentity, repo, terminal, insights, publicUrl,
-    });
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined, // stateless
-      enableJsonResponse: true,
-    });
+    let server;
+    let transport;
+    try {
+      server = createArtifactMcpServer({
+        identity: res.locals.mcpIdentity, repo, terminal, insights, publicUrl,
+      });
+      transport = new StreamableHTTPServerTransport({
+        sessionIdGenerator: undefined, // stateless
+        enableJsonResponse: true,
+      });
+    } catch (e) {
+      // async handler 沒接住的 throw 在 Express 4 會變成 unhandled rejection
+      console.error('[mcp] server setup failed:', e?.message ?? e);
+      if (!res.headersSent) jsonRpcError(res, 500, -32603, 'Internal error');
+      return;
+    }
     let closed = false;
     res.on('close', () => {
       if (closed) return;

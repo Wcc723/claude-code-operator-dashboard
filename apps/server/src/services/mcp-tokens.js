@@ -6,7 +6,8 @@ import {
 import { resolve, join } from 'node:path';
 
 // CODD artifact MCP 的 bearer token 管理。
-// - 每個 CODD 開的 PTY 一組 token（issue / revoke），只放記憶體：server 重啟時 PTY 本來就全部結束，token 跟著失效。
+// - 每個 CODD 開的 PTY 一組 token（issue / revoke），digest 只放記憶體。in-process 的 PTY 在 server 重啟時全部結束，
+//   token 跟著失效；PTY holder 持有的 session 活過重啟，新的 server 用 adopt() 從它的設定檔認回 token。
 // - 另有一組 host token（<dataDir>/mcp-host-token），給不是 CODD 開的 Claude session 手動掛 MCP 用。
 // - token 只寫進 0600 的設定檔；不寫 log、不放進 API 回應或錯誤訊息。
 // - 比對一律用 SHA-256 digest + timingSafeEqual（長度固定，不會因長度不同提早結束）。
@@ -186,8 +187,26 @@ export class McpTokens {
     return this._hostCache.digest;
   }
 
-  // 啟動時清掉上次留下的設定檔（那些 PTY 都已經不在了，token 也只存在上一個 process 的記憶體裡）
-  cleanupStale() {
+  // server 重啟後接回還活著的 session（PTY holder）：從它的設定檔讀回 token，重新登記 digest。
+  // 設定檔裡的網址跟現在的不同（PORT / HOST 改過）時照樣登記，但那個 session 連不到，記一行警告。→ true = 認回來了
+  adopt(terminalId) {
+    let raw;
+    try { raw = readFileSync(this.configPathFor(terminalId), 'utf8'); } catch { return false; }
+    let server = null;
+    try { server = JSON.parse(raw)?.mcpServers?.[SERVER_NAME] ?? null; } catch { return false; }
+    const m = /^Bearer\s+(\S+)$/.exec(String(server?.headers?.Authorization ?? ''));
+    const token = m ? m[1] : null;
+    if (!token || !TOKEN_RE.test(token)) return false;
+    if (server?.url !== this.url) {
+      console.error(`[mcp-tokens] session ${terminalId} was started with a different MCP URL; restart that session to use artifact tools`);
+    }
+    this._byTerminal.set(terminalId, digest(token));
+    return true;
+  }
+
+  // 啟動時清掉上次留下的設定檔（那些 PTY 都已經不在了，token 也只存在上一個 process 的記憶體裡）。
+  // keep(terminalId) → true 的不刪：另一個還活著的 server（共用同一個 data 目錄）發出去、還在用的
+  cleanupStale({ keep = null } = {}) {
     this._ensureDir();
     let names = [];
     try { names = readdirSync(this.dir); } catch { return 0; }
@@ -197,6 +216,11 @@ export class McpTokens {
       const terminalId = name.endsWith('.json') ? name.slice(0, -5) : null;
       // 這個 process 自己發出去、還在用的不刪
       if (terminalId && this._byTerminal.has(terminalId)) continue;
+      if (terminalId && typeof keep === 'function') {
+        let k = false;
+        try { k = !!keep(terminalId); } catch { k = true; }
+        if (k) continue;
+      }
       try { unlinkSync(join(this.dir, name)); removed++; } catch {}
     }
     return removed;

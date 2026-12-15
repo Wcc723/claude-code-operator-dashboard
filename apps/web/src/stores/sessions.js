@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia';
 import { api } from '../api.js';
+import { reconnectTerminals } from '../composables/terminalPoolHooks.js';
 
 const SESSIONS_POLL_MS = 5000;
 const SYSTEM_POLL_MS = 10000;
@@ -77,6 +78,17 @@ export function sessionState(s) {
   return KNOWN_STATES.has(st) ? st : 'unknown';
 }
 
+// 中斷（server 停止 / 崩潰而結束）只是 exited 的一種：狀態燈照樣是 ended，另外看 interrupted / interrupt_reason
+export function isInterrupted(s) {
+  return !!s && s.status === 'exited' && s.interrupted === true && !s.replaced_by && !s.removed;
+}
+
+// 列表輪詢失敗時算不算「連不上 server」：網路錯誤（沒有 status）或 5xx（Cloudflare 502 / 530）。
+// 401 交給 App 登出；其他 4xx 是 server 有回應，不算離線
+function isServerDown(e) {
+  return !e?.status || e.status >= 500;
+}
+
 function ts(iso) {
   const t = iso ? Date.parse(iso) : NaN;
   return Number.isFinite(t) ? t : 0;
@@ -129,6 +141,10 @@ export const useSessionsStore = defineStore('sessions', {
     system: null,
     loaded: false,
     error: null,
+    // 列表輪詢連不上 server（保留舊的 items）：側欄顯示「重新連線中」，恢復時讓終端機的 stream 立刻重接
+    offline: false,
+    // 剛接續成功的 session：{ id, interrupted, at }（session 頁顯示「已接回對話」提示用）
+    lastResumed: null,
     clientId: loadClientId(),
     drawerOpen: false,
     focusMode: loadFlag('codd.focusMode'),
@@ -149,7 +165,28 @@ export const useSessionsStore = defineStore('sessions', {
     waitingCount() {
       return this.active.filter((x) => sessionState(x) === 'waiting').length;
     },
+    // server 停止 / 崩潰而中斷、還沒被接續或重開的 session（新的在前）
+    interruptedSessions() {
+      return this.stopped.filter(isInterrupted);
+    },
+    // 其中可以接續對話的（「全部接續」會處理的就是這些）
+    resumableInterrupted() {
+      return this.interruptedSessions.filter((x) => x.resumable === true);
+    },
+    resumableInterruptedCount() {
+      return this.resumableInterrupted.length;
+    },
     byId: (s) => (id) => s.items.find((x) => x.id === id) ?? null,
+    // 沿著 replaced_by 找到最後接手的 session id（最多 20 層，資料有環也不會卡住）
+    latestId: (s) => (id) => {
+      let cur = id;
+      for (let i = 0; i < 20; i++) {
+        const next = s.items.find((x) => x.id === cur)?.replaced_by;
+        if (typeof next !== 'string' || !next || next === cur) break;
+        cur = next;
+      }
+      return cur;
+    },
   },
 
   actions: {
@@ -183,6 +220,8 @@ export const useSessionsStore = defineStore('sessions', {
       this.system = null;
       this.loaded = false;
       this.error = null;
+      this.offline = false;
+      this.lastResumed = null;
       this.drawerOpen = false;
     },
 
@@ -226,8 +265,15 @@ export const useSessionsStore = defineStore('sessions', {
             if (seq <= colorSince && !colorPending.has(id)) colorTouched.delete(id);
           }
           this.error = null;
+          // 從連不上變回連得上（server 重啟完了）：斷掉的終端機 stream 立刻重接，不等退避。
+          // 排到下一輪：先讓畫面吃到新列表（這段期間結束的 session 會先被標成 exited，就不用再接）
+          if (this.offline) {
+            this.offline = false;
+            setTimeout(reconnectTerminals, 0);
+          }
         } catch (e) {
           this.error = e.message;
+          this.offline = isServerDown(e);
         } finally {
           this.loaded = true;
           if (sessionsInflight === run) sessionsInflight = null;
@@ -361,6 +407,31 @@ export const useSessionsStore = defineStore('sessions', {
       this._upsert(s);
       await this.refresh({ force: true });
       return this.byId(s.id) ?? s;
+    },
+
+    // 接續對話：回傳新的 session（id 跟舊的不同，舊的 replaced_by 指向它）。
+    // 錯誤原樣丟給呼叫端（err.body.code 決定怎麼處理，見 composables/sessionResume.js）
+    async resume(id, { terminateOld = false } = {}) {
+      const s = await api.resumeSession(id, { terminateOld });
+      this._upsert(s);
+      await this.refresh({ force: true });
+      return this.byId(s.id) ?? s;
+    },
+
+    // 全部接續（server 依序開）：回傳 restarted（[{ from, to, error, code }]，to = null 是那個失敗）
+    async resumeAll() {
+      const r = await api.resumeInterrupted();
+      const restarted = Array.isArray(r?.restarted) ? r.restarted : [];
+      await this.refresh({ force: true });
+      return restarted;
+    },
+
+    noteResumed(id, interrupted) {
+      this.lastResumed = id ? { id, interrupted: !!interrupted, at: Date.now() } : null;
+    },
+
+    clearResumed() {
+      this.lastResumed = null;
     },
 
     async remove(id) {

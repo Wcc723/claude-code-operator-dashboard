@@ -14,6 +14,8 @@ import { KanbanRepo } from './services/kanban-repo.js';
 import { AuthGate } from './services/auth-gate.js';
 import { LaunchProfileRepo } from './services/launch-profile-repo.js';
 import { TerminalManager } from './services/terminal-manager.js';
+import { SessionStore } from './services/session-store.js';
+import { HolderPtyBackend } from './services/pty-backend.js';
 import { SessionInsights } from './services/session-insights.js';
 import { resolveStatusDir } from './services/status-paths.js';
 import { SystemSampler } from './services/system-stats.js';
@@ -62,7 +64,7 @@ if (process.env.CODD_ARTIFACTS_MCP !== '0') {
   try {
     // CODD_ARTIFACTS_AUTO_ALLOW=0：不帶 --settings，artifact 工具照 Claude Code 的權限設定問使用者
     mcpTokens = new McpTokens({ dataDir, port: PORT, host: HOST, autoAllow: process.env.CODD_ARTIFACTS_AUTO_ALLOW !== '0' });
-    mcpTokens.cleanupStale();
+    // 舊設定檔的清理（cleanupStale）等 session 還原完再做：holder 持有、活過重啟的 session 還要用它們的設定檔
     // 自動允許 mcp__codd-artifacts 的權限設定檔（固定內容、不含 token；spawn 時也會再確認一次）
     try { mcpTokens.ensureSettings(); } catch (e) {
       console.error('[codd-server] artifact MCP settings not written:', e?.code || e?.message);
@@ -84,6 +86,25 @@ const insights = new SessionInsights({ statusDir });
 // 帳號切換：Claude 走 cswap、Codex 走 codex app-server + 本機帳號庫（CSWAP_BIN / CODEX_BIN / CODEX_HOME / CODD_CODEX_VAULT）
 const claudeAccounts = new ClaudeAccounts();
 const codexAccounts = new CodexAccounts();
+const artifactMaxBytes = Number(process.env.CODD_ARTIFACT_MAX_BYTES);
+const artifactRepo = new ArtifactRepo(db, {
+  maxContentBytes: Number.isFinite(artifactMaxBytes) && artifactMaxBytes > 0 ? artifactMaxBytes : undefined,
+});
+
+// session 寫進 SQLite：server 重啟後還原列表、中斷的可以接續（--resume）。
+// 同一個 DB 有好幾個 server（dev、試跑、常駐）時，各自只管自己 data 目錄、自己開的 session
+const retentionDays = Number(process.env.CODD_SESSION_RETENTION_DAYS) > 0 ? Number(process.env.CODD_SESSION_RETENTION_DAYS) : 14;
+const sessionStore = new SessionStore(db, { dataDir });
+// PTY holder：每個 session 一個獨立行程持有 PTY，server 崩潰 / 重啟時 claude 照常跑（CODD_PTY_HOLDER=0 改回 in-process）。
+// 接回既有 holder 一律做（就算這次關掉了 holder，之前開的照樣接得回來）
+let holderBackend = null;
+try {
+  holderBackend = new HolderPtyBackend({ dataDir });
+} catch (e) {
+  console.error('[codd-server] pty holder unavailable:', e?.code || e?.message);
+}
+const useHolder = process.env.CODD_PTY_HOLDER !== '0' && holderBackend !== null;
+
 const terminal = new TerminalManager({
   profiles: profileRepo,
   logDir: join(dataDir, 'sessions'),
@@ -92,18 +113,53 @@ const terminal = new TerminalManager({
   claudeAccounts,
   hasTranscript: (cwd, claudeSessionId) => insights.hasTranscript(cwd, claudeSessionId),
   reportedSessionId: (terminalId) => insights.reportedSessionId(terminalId),
+  sessionInUse: (terminalId, claudeSessionId) => insights.sessionInUse(terminalId, claudeSessionId),
+  store: sessionStore,
+  backend: useHolder ? holderBackend : null,
+  adoptBackend: holderBackend,
+  retentionDays,
+  // 接續（同一段對話）之後，舊 session 建立的 artifact 交給新 session
+  onResumed: (oldId, newId) => artifactRepo.reassignOrigin(oldId, newId),
 });
+// listen 之前先把上一個 server 留下的 session 還原好：holder 的接回來（同一個 id），其他的標成中斷。
+// 先還原再 listen，前端重連時才不會拿到 404 而放棄
+let restored = { adopted: 0, interrupted: 0 };
+try {
+  restored = await terminal.restore({ adoptMcp: (id) => mcpTokens?.adopt(id) ?? false });
+} catch (e) {
+  // 還原失敗不擋啟動：列表少了舊的 session，新的照常能開
+  console.error('[codd-server] session restore failed:', e?.stack || e?.message || e);
+}
+// 另一個還活著的 server（共用 data 目錄）發出去的 MCP 設定檔不刪
+try { mcpTokens?.cleanupStale({ keep: (id) => sessionStore.isForeignLive(id) }); } catch (e) {
+  console.error('[codd-server] artifact MCP cleanup failed:', e?.code || e?.message);
+}
+sessionStore.startHeartbeat();
+try { terminal.prune(); } catch (e) { console.error('[codd-server] session prune failed:', e?.message); }
+const pruneTimer = setInterval(() => {
+  try { terminal.prune(); } catch (e) { console.error('[codd-server] session prune failed:', e?.message); }
+}, 24 * 3600 * 1000);
+pruneTimer.unref();
+
 // 切換預設帳號時顧到固定帳號的 session（受影響時先問、再重開或只切換）
 const claudeSwitch = new ClaudeSwitchCoordinator({ claude: claudeAccounts, terminal });
-const artifactMaxBytes = Number(process.env.CODD_ARTIFACT_MAX_BYTES);
-const artifactRepo = new ArtifactRepo(db, {
-  maxContentBytes: Number.isFinite(artifactMaxBytes) && artifactMaxBytes > 0 ? artifactMaxBytes : undefined,
-});
 // 通知只在 session 明確閒置（hook / registry 回報 idle）時打進終端機；CODD_ARTIFACT_NOTIFY_UNKNOWN=1 才在狀態不明時也送
 const notifier = new ArtifactNotifier({
   terminal, insights, repo: artifactRepo,
   notifyOnUnknown: process.env.CODD_ARTIFACT_NOTIFY_UNKNOWN === '1',
 });
+// 上次沒送出的通知：listen 之後（自動接續的話等接續完）再對帳，見 app.listen 的 callback
+const autoResume = process.env.CODD_AUTO_RESUME === '1';
+// 別人的 session：另一個還活著的 server 在管，或屬於別的 data 目錄（只有那個目錄的 server 接得回來）。它們的通知不動
+function foreignSession(id) {
+  const row = sessionStore.get(id);
+  return !!row && (row.data_dir !== sessionStore.dataDir || sessionStore.isForeignLive(id));
+}
+function reconcileNotifications({ expire }) {
+  try { notifier.reconcilePending({ isForeign: foreignSession, expire }); } catch (e) {
+    console.error('[codd-server] artifact notify reconcile failed:', e?.message);
+  }
+}
 const sampler = new SystemSampler({ terminal });
 const authGate = new AuthGate({
   clientId: process.env.GOOGLE_CLIENT_ID,
@@ -195,12 +251,42 @@ app.use((err, req, res, next) => {
   res.status(status).json(body);
 });
 
+let listening = false;
 const server = app.listen(PORT, HOST, () => {
+  listening = true;
   console.log(`[codd-server] listening on http://${HOST}:${PORT}`);
   console.log(`[codd-server] channel: ${reader.root}`);
   console.log(`[codd-server] db: ${resolve(dbPath)}`);
   console.log(`[codd-server] status dir: ${statusDir}`);
   console.log(`[codd-server] artifacts: ${publicUrl}/artifacts（MCP ${mcpTokens ? 'on' : 'off'}）`);
+  console.log(`[codd-server] sessions: PTY holder ${useHolder ? 'on' : 'off'}; restored ${restored.adopted} running, ${restored.interrupted} interrupted`);
+  // 上次沒送出的通知：活著的 session（holder 接回的）重新排隊
+  reconcileNotifications({ expire: !autoResume });
+  // 自動接續（預設關）：一個接一個開真正的 claude（固定帳號的會跑 cswap run），所以要明確打開。
+  // 包括上次正常關機時標成中斷的（這次啟動不一定有新的中斷）
+  if (autoResume) {
+    terminal.resumeInterrupted({ auto: true })
+      .then(({ restarted, skipped = [] }) => {
+        const ok = restarted.filter(r => r.to).length;
+        if (restarted.length) console.log(`[codd-server] auto-resume: ${ok}/${restarted.length} resumed`);
+        for (const r of restarted) if (!r.to) console.log(`[codd-server] auto-resume failed ${r.from}: ${r.code || ''} ${r.error || ''}`);
+        // too_old：中斷超過 24 小時；crash_loop：接續出來的 session 跑不到 10 分鐘又中斷（留給人決定）
+        for (const k of skipped) console.log(`[codd-server] auto-resume skipped ${k.id}: ${k.reason}`);
+      })
+      .catch((e) => console.error('[codd-server] auto-resume failed:', e?.message))
+      // 接續出來的 session 也接得到它們的通知（resolveLive 沿 replaced_by 找到新的）；還是找不到的才改 no_session
+      .finally(() => reconcileNotifications({ expire: true }));
+  }
+});
+// listen 失敗（EADDRINUSE 之類）：記下原因後結束，交給 launchd 重試（沒接 'error' 會變成 uncaught exception）。
+// 開始服務之後的 server 錯誤只記下來
+server.on('error', (e) => {
+  if (listening) {
+    console.error(`[codd-server] http server error: ${e?.code || ''} ${e?.message || e}`);
+    return;
+  }
+  console.error(`[codd-server] listen failed: ${e?.code || ''} ${e?.message || e}`);
+  shutdown('listen-error', 1);
 });
 
 // 讓 keep-alive 連線立刻收到 FIN 而不是等到 idle，避免 port 卡 TIME_WAIT
@@ -208,8 +294,13 @@ server.keepAliveTimeout = 1000;
 server.headersTimeout = 2000;
 
 let shuttingDown = false;
-async function shutdown(signal) {
-  if (shuttingDown) return;
+// reason：'shutdown'（正常重啟）| 'crash'（uncaughtException）。in-process 的 session 會標成這個中斷原因
+async function shutdown(signal, exitCode = 0, reason = 'shutdown') {
+  if (shuttingDown) {
+    // 收尾途中又出事：不再等
+    if (exitCode) process.exit(exitCode);
+    return;
+  }
   shuttingDown = true;
   console.log(`\n[codd-server] ${signal} received, shutting down…`);
 
@@ -220,7 +311,7 @@ async function shutdown(signal) {
   }, 12000).unref();
 
   sampler.stop();
-  // 還在等 session 閒置的 artifact 通知不再送（DB 留 pending，下次啟動改成 no_session）
+  // 還在等 session 閒置的 artifact 通知不再送（DB 留 pending，下次啟動對帳：session 還活著就重新排隊）
   notifier.stop();
   // cswap / codex app-server 子行程：codex 探測用的暫存 CODEX_HOME 裡有 token，要等它清完（stop 自己最多等 4 s）
   claudeAccounts.stop();
@@ -232,27 +323,40 @@ async function shutdown(signal) {
   }
   const httpClosed = new Promise(r => server.close(() => r()));
 
-  // 2. PTY：SIGTERM → 5s graceful → SIGKILL → 2s reap，await 全部死乾淨
+  // 2. PTY：holder 持有的 session 只斷線（繼續跑，下一個 server 接回來）；
+  //    in-process 的先在 DB 標「因關機中斷」，再 SIGTERM → 5s graceful → SIGKILL → 2s reap，await 全部死乾淨
   let killErr;
   try {
-    await terminal.killAll();
-    console.log('[codd-server] all PTY children terminated');
+    await terminal.shutdown({ reason });
+    console.log('[codd-server] in-process PTY children terminated; PTY holders detached');
   } catch (e) {
     killErr = e;
   }
+  // 標成已停止：下一個 server 啟動時立刻接手這些 session
+  sessionStore.stop();
 
   // 3. 等 HTTP 完全關掉再關 DB（PTY 在 onExit 會 logStream.end()，先讓它寫完）
   await httpClosed;
   await accountsStopped;
   try { db.close(); } catch {}
 
-  if (killErr) console.error('[codd-server] killAll error', killErr);
+  if (killErr) console.error('[codd-server] shutdown error', killErr);
   console.log('[codd-server] closed cleanly');
-  process.exit(0);
+  process.exit(exitCode);
 }
 
 process.on('SIGINT', () => { shutdown('SIGINT'); });
 process.on('SIGTERM', () => { shutdown('SIGTERM'); });
 process.on('SIGHUP', () => { shutdown('SIGHUP'); });
+// 沒接住的 promise rejection：記下來，不結束（Node 預設會直接結束 process）
+process.on('unhandledRejection', (e) => {
+  console.error('[codd-server] unhandledRejection:', e?.stack || e?.message || e);
+});
+// 沒接住的例外：process 的狀態已經不可信，記下來後走正常的關機流程（holder 的 session 留著，
+// in-process 的標成中斷），結束碼 1 交給 launchd 重啟
+process.on('uncaughtException', (e) => {
+  console.error('[codd-server] uncaughtException:', e?.stack || e?.message || e);
+  shutdown('uncaughtException', 1, 'crash');
+});
 
 export { db, reader, repo, authGate };

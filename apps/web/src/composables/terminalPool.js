@@ -3,6 +3,7 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { api } from '../api.js';
+import { registerTerminalPool } from './terminalPoolHooks.js';
 import { pickScrollMode } from '../lib/terminal-touch.js';
 import { textLinksAtRow, scanTextLinks, overlapsRanges, mergeLinkList, rangeContains, webTarget, displayUrl } from '../lib/terminal-links.js';
 
@@ -1012,3 +1013,20 @@ export function release(id) {
 export function releaseAll() {
   for (const id of [...pool.keys()]) release(id);
 }
+
+// server 重新連上（sessions store 的列表輪詢從失敗轉成成功）：還需要 stream、但已經斷掉或在等重試的 entry 立刻重接。
+// 不等退避（經過 Tunnel 時最長 30 秒），也救回探測時剛好碰到 404 而放棄的。
+// 'reconnecting' 是瀏覽器自己在重連（間隔約 3 秒）：一樣直接重開一條，server 會 reset + 重播
+export function reconnectAll() {
+  for (const e of pool.values()) {
+    if (e.disposed || e.state.exited) continue;
+    const s = e.state.stream;
+    if (s !== 'closed' && s !== 'reconnecting' && !needsStream(e)) continue;
+    if (SINGLE_STREAM && !e.container) continue; // 停車中不佔連線，attach 時再接
+    if (e.retryTimer) { clearTimeout(e.retryTimer); e.retryTimer = null; }
+    e.retries = 0;
+    connect(e);
+  }
+}
+
+registerTerminalPool({ release, reconnectAll });

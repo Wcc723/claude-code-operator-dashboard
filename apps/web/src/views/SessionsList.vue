@@ -5,6 +5,7 @@ import { api } from '../api.js';
 import { useSessionsStore, sessionState, STATE_META } from '../stores/sessions.js';
 import { colorHex, colorMeta } from '../colors.js';
 import ColorPicker from '../components/ColorPicker.vue';
+import { interruptText, useResume, useSessionNav } from '../composables/sessionResume.js';
 
 const router = useRouter();
 const store = useSessionsStore();
@@ -48,24 +49,82 @@ async function spawn() {
   finally { spawning.value = false; }
 }
 
-async function kill(id) {
+// 接續對話：跟 RESTART 不同，成功後直接換到新的 session（同側欄、首頁）。
+// 舊的 claude 行程還在跑時在那一列下面確認
+const nav = useSessionNav();
+const { resumingId, ask: resumeAsk, error: resumeErr, resume, cancelAsk } = useResume();
+const shownError = computed(() => error.value || resumeErr.value?.text || '');
+
+// KILL / RESTART / REMOVE 進行中的那一列；跟接續一樣，進行中所有列的動作按鈕都停用（一次只做一件事）
+const actingId = ref(null);
+const busy = computed(() => !!actingId.value || !!resumingId.value);
+
+async function act(id, fn) {
+  if (busy.value) return;
+  actingId.value = id;
+  error.value = null;
+  cancelAsk();
+  resumeErr.value = null;
+  try {
+    await fn();
+  } catch (e) {
+    error.value = e?.message || 'failed';
+  } finally {
+    actingId.value = null;
+  }
+}
+
+async function reloadAll() {
+  await load();
+  store.refresh({ force: true });
+}
+
+function kill(id) {
   if (!confirm('Kill this session?')) return;
-  await api.killSession(id);
-  await load();
-  store.refresh({ force: true });
+  return act(id, async () => {
+    await api.killSession(id);
+    await reloadAll();
+  });
 }
 
-async function restart(id) {
-  await api.restartSession(id);
-  await load();
-  store.refresh({ force: true });
+// RESTART：留在這頁、重新整理列表（跟接續不同）。這頁的列表不會自己更新，
+// 可能按到已經被別處接續 / 重開過的舊紀錄（409 replaced）：換到接手的那個
+function restart(id) {
+  return act(id, async () => {
+    const origin = nav.currentPath();
+    try {
+      await api.restartSession(id);
+    } catch (e) {
+      const b = e?.body ?? {};
+      if (e?.status === 409 && b.code === 'replaced' && typeof b.replaced_by === 'string' && b.replaced_by) {
+        await store.refresh({ force: true });
+        if (await nav.goReplaced(id, store.latestId(b.replaced_by), { origin })) return;
+        await load();
+        return;
+      }
+      if (e?.status === 409 && b.code === 'busy') throw new Error('RESTART 失敗：另一個接續 / 重開正在進行，稍後再試一次');
+      throw new Error(`RESTART 失敗：${e?.message || 'failed'}`);
+    }
+    await reloadAll();
+  });
 }
 
-async function remove(id) {
+function resumeRow(s, opts) {
+  if (busy.value) return;
+  error.value = null;
+  return resume(s.id, opts);
+}
+
+function interruptTitle(s) {
+  return interruptText(s);
+}
+
+function remove(id) {
   if (!confirm('Remove this session from the list? (執行中會先 kill)')) return;
-  await api.removeSession(id);
-  await load();
-  store.refresh({ force: true });
+  return act(id, async () => {
+    await api.removeSession(id);
+    await reloadAll();
+  });
 }
 
 onMounted(load);
@@ -156,7 +215,7 @@ function runtime(s) {
     <button @click="load">↻ REFRESH</button>
   </div>
   <p class="section-meta">{{ indexLabel || 'LOADING…' }}</p>
-  <p v-if="error" class="error">{{ error }}</p>
+  <p v-if="shownError" class="error">{{ shownError }}</p>
 
   <p v-if="loading" class="notice">// loading …</p>
   <p v-else-if="!sessions.length" class="notice">// no sessions — click + NEW to spawn</p>
@@ -183,6 +242,7 @@ function runtime(s) {
         <span v-if="s.status === 'running' && s.activity" :class="['chip', 'state', `st-${stateOf(s)}`]">{{ STATE_META[stateOf(s)].label }}</span>
         <span v-if="s.title && s.profile_name" class="chip dim">{{ s.profile_name }}</span>
         <span v-if="s.removed" class="chip dim">removed</span>
+        <span v-if="s.interrupted && !s.replaced_by" class="chip warn" :title="interruptTitle(s)">中斷</span>
         <span class="chip">pid: {{ s.pid }}</span>
         <span class="chip">run: {{ runtime(s) }}</span>
         <span v-if="s.restart_count" class="chip">restarts: {{ s.restart_count }}</span>
@@ -198,13 +258,59 @@ function runtime(s) {
           @keydown.enter.stop
           @keydown.space.stop
         ><span class="tag-dot" :class="{ none: !colorHex(colorOf(s)) }" aria-hidden="true" /></button>
-        <button v-if="s.status === 'running'" @click.stop="kill(s.id)" class="danger">KILL</button>
-        <button @click.stop="restart(s.id)">RESTART</button>
-        <button v-if="!s.removed" @click.stop="remove(s.id)" class="danger">REMOVE</button>
+        <button
+          v-if="s.status === 'running'"
+          type="button"
+          class="danger"
+          :disabled="busy"
+          @click.stop="kill(s.id)"
+          @keydown.enter.stop
+          @keydown.space.stop
+        >{{ actingId === s.id ? 'KILL…' : 'KILL' }}</button>
+        <button
+          v-if="s.resumable"
+          type="button"
+          :disabled="busy"
+          title="用 claude --resume 接回同一段對話，並換到新的 session"
+          @click.stop="resumeRow(s)"
+          @keydown.enter.stop
+          @keydown.space.stop
+        >{{ resumingId === s.id ? '↻ 接續中…' : '↻ 接續' }}</button>
+        <!-- 已經被重開 / 接續過的舊紀錄不能再 RESTART（server 會擋）：點這列進去會看到接手的 session -->
+        <button
+          v-if="!s.replaced_by"
+          type="button"
+          :disabled="busy"
+          @click.stop="restart(s.id)"
+          @keydown.enter.stop
+          @keydown.space.stop
+        >RESTART</button>
+        <button
+          v-if="!s.removed"
+          type="button"
+          class="danger"
+          :disabled="busy"
+          @click.stop="remove(s.id)"
+          @keydown.enter.stop
+          @keydown.space.stop
+        >REMOVE</button>
       </div>
       <div class="meta">
         <span v-if="s.cwd_short || s.cwd" class="cwd">{{ s.cwd_short || s.cwd }}</span>
         → <code>{{ s.command }}</code>
+      </div>
+      <!-- 舊的 claude 行程還在跑（409 old_process_alive）：畫面內確認。這一列整列是 role=button，按鍵與點擊不能冒泡上去 -->
+      <div
+        v-if="resumeAsk?.id === s.id"
+        class="ask-row"
+        role="group"
+        aria-label="舊的 claude 行程還在跑"
+        @click.stop
+        @keydown.stop
+      >
+        <span class="ask-q" role="alert">舊的 claude 行程<template v-if="resumeAsk.pid">（pid {{ resumeAsk.pid }}）</template>還在跑，要結束它再接續嗎？</span>
+        <button type="button" class="danger" :disabled="busy" @click="resumeRow(s, { terminateOld: true })">{{ resumingId === s.id ? '接續中…' : '結束並接續' }}</button>
+        <button type="button" :disabled="busy" @click="cancelAsk">取消</button>
       </div>
       <div
         v-if="colorFor === s.id"
@@ -253,6 +359,7 @@ function runtime(s) {
 }
 .chip.primary { background: var(--success); border-color: var(--success); color: #000; }
 .chip.dim { color: var(--dim); }
+.chip.warn { color: var(--amber-dim); border-color: var(--amber-dim); font-family: var(--cjk); }
 .spacer { flex: 1; }
 .lamp { width: 12px; text-align: center; font-size: 12px; }
 .st-waiting { color: var(--amber); }
@@ -307,6 +414,22 @@ function runtime(s) {
   padding-top: 10px;
   border-top: 1px dashed var(--line-bright);
   cursor: default;
+}
+.ask-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+  margin-top: 10px;
+  padding: 8px 0 0 10px;
+  border-left: 2px solid var(--amber-dim);
+  cursor: default;
+}
+.ask-q {
+  font-family: var(--cjk);
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--amber);
 }
 .tag-label {
   font-size: 11.5px;
